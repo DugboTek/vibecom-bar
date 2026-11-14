@@ -6,6 +6,23 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Pace Codex to each reset** (Settings → Codex Pacing). Codex weekly
+  allowance left at a reset is lost, while an untouched account keeps its
+  week. With pacing on, new Codex sessions use the account whose running week
+  resets soonest, and Fast mode (`service_tier = "fast"`, which draws included
+  usage at 2.5×) turns on for new sessions whenever your recent pace would
+  leave allowance unused at the reset, and off again when Fast would run out
+  early. The pace comes from the last day of readings, with Fast-mode usage
+  scaled back to Standard so it does not feed itself. Vibecom edits only those
+  two keys in `~/.codex/config.toml`, restores them exactly when pacing turns
+  Fast off, is switched off, or the app quits, and stops managing them if you
+  change `service_tier` yourself.
+- **Credit guard.** Codex keeps working past a spent weekly allowance by
+  spending purchased credits, and a session keeps the account it started on.
+  vibecom bar now reads the rate-limit readings Codex writes into running
+  session transcripts and warns (banner and notification) when sessions are
+  paying with credits, naming the account.
+
 - One-line install that needs no Xcode:
   `curl -fsSL https://vibecom.build/bar/install.sh | bash`. It verifies the
   release checksum and the Developer ID team, quits a running copy, swaps the
@@ -18,6 +35,18 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
 - Versioned build metadata and a repository-owned app icon.
 
 ### Fixed
+
+- Sessions still running on a used-up account that was no longer the active
+  one were never asked to move, because only an auto swap of the active
+  account queued a handoff. They kept going and spent credits. With auto swap
+  and Live Handoff on, those sessions now move to the active account after
+  their current turn.
+- Live Handoff no longer hands off scripted runs (`codex exec`, `claude -p`).
+  Resuming one turned a job into an interactive session with no terminal; a
+  scripted run exits after its turn and its next run uses the new login. The
+  check reads the live process, so relays started by older builds are covered.
+- Asking running sessions to move is now idempotent: a session already asked,
+  or already on the target account, is not signalled again on each refresh.
 
 - Source builds on a Mac with only the Command Line Tools failed with
   "plugin for module 'SwiftUIMacros' not found". `build-app.sh` now uses an

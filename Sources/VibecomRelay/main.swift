@@ -63,6 +63,8 @@ private final class RelayRuntime: @unchecked Sendable {
     }
 
     func receivedSwapRequest() {
+        // A scripted run exits after its turn; the next one uses the new login.
+        guard !RelayArguments.isOneShot(provider: provider, arguments: originalArguments) else { return }
         guard let command = try? RelayFiles.read(
             RelayCommand.self, from: RelayPaths.command(relayPID))
         else { return }

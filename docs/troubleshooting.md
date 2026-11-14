@@ -68,6 +68,26 @@ session did not move:
   `launchctl unsetenv CLAUDE_CODE_OAUTH_TOKEN`, then reopen your terminal app
   (Xirp, Terminal) and start new sessions.
 - A session moves only between turns, after it next goes idle.
+- **It is a scripted run** (`codex exec`, `claude -p`). These are never moved:
+  they exit after their turn, and the next run uses the new login.
+
+## "Codex is paying with credits"
+
+A Codex session is still running on an account whose weekly allowance is used
+up, so Codex is charging that account's purchased credits. The banner names
+the account. With auto swap and Live Handoff on, interactive sessions started
+through the relay move after their current turn. Anything else keeps going
+until it ends: quit it and run `codex resume` to continue on the active
+account, or let a `codex exec` job finish.
+
+## Codex Fast mode turned on by itself
+
+That is **Pace Codex to each reset** (Settings → Codex Pacing). The line under
+the toggle shows the projection behind the choice. Fast mode applies to new
+Codex sessions only and uses included allowance 2.5× faster, so vibecom bar
+turns it on only while your pace would otherwise leave allowance unused at
+the reset. Turn the setting off and the original `service_tier` comes back.
+If you set `service_tier` yourself, vibecom bar leaves it alone.
 
 ## Claude says "Not logged in"
 

@@ -14,6 +14,10 @@ struct AccountsView: View {
                 SwitchFailureBanner(message: failure) { model.dismissSwitchFailure() }
             }
 
+            if let warning = model.creditBurnWarning {
+                SwitchFailureBanner(message: warning) { model.dismissCreditBurnWarning() }
+            }
+
             if model.hasAccounts {
                 ForEach(Provider.allCases) { provider in
                     let statuses = model.statuses(for: provider)

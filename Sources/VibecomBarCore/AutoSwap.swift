@@ -90,12 +90,15 @@ public enum AutoSwapPlanner {
     }
 
     /// One account's state for the activity log.
-    public static func logLine(for status: AccountStatus) -> String {
+    public static func logLine(for status: AccountStatus, now: Date = Date()) -> String {
         var parts = ["\(status.account.provider.displayName) \(status.account.label)"]
         if status.isActive { parts.append("ACTIVE") }
         if let windows = status.snapshot?.windows, !windows.isEmpty {
-            parts.append(windows.map { "\($0.label) \(UsageFormatter.percent($0.usedFraction))" }
-                .joined(separator: ", "))
+            parts.append(windows.map { window in
+                let reset = window.resetsAt.map { " (resets in \(UsageFormatter.countdown(to: $0, from: now)))" } ?? ""
+                return "\(window.label) \(UsageFormatter.percent(window.usedFraction))\(reset)"
+            }
+            .joined(separator: ", "))
         } else {
             parts.append("no usage")
         }
@@ -116,7 +119,7 @@ public enum AutoSwapPlanner {
         }
     }
 
-    static func isNearLimit(_ status: AccountStatus) -> Bool {
+    public static func isNearLimit(_ status: AccountStatus) -> Bool {
         status.snapshot?.windows.contains {
             $0.isExhausted || $0.usedFraction >= 0.99
         } ?? false

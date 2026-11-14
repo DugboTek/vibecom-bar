@@ -13,6 +13,9 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var blurAccountNames: Bool = false
     public var autoSwapEnabled: Bool = false
     public var liveRelayEnabled: Bool = false
+    /// Work on the Codex window that resets soonest and use Fast mode when
+    /// the pace would leave allowance unused at the reset.
+    public var codexPacingEnabled: Bool = false
 
     public init() {}
 
@@ -27,6 +30,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         blurAccountNames = try values.decodeIfPresent(Bool.self, forKey: .blurAccountNames) ?? false
         autoSwapEnabled = try values.decodeIfPresent(Bool.self, forKey: .autoSwapEnabled) ?? false
         liveRelayEnabled = try values.decodeIfPresent(Bool.self, forKey: .liveRelayEnabled) ?? false
+        codexPacingEnabled = try values.decodeIfPresent(Bool.self, forKey: .codexPacingEnabled) ?? false
         refreshInterval = storedRefreshInterval
     }
 
@@ -43,7 +47,7 @@ public struct Preferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case storedRefreshInterval = "refreshInterval"
         case menuBarStyle, alertThresholds, notifyOnReset, showInactiveAccounts, launchAtLogin,
-            blurAccountNames, autoSwapEnabled, liveRelayEnabled
+            blurAccountNames, autoSwapEnabled, liveRelayEnabled, codexPacingEnabled
     }
 }
 

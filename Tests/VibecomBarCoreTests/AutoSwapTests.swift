@@ -133,8 +133,9 @@ struct AutoSwapTests {
     @Test("describes each account for the activity log without any token")
     func logLines() {
         let line = AutoSwapPlanner.logLine(
-            for: status("main", active: true, used: 0.5, resetIn: 60, error: .rateLimited))
-        #expect(line == "Claude Code main | ACTIVE | Weekly 50% | error: Rate limited — retrying")
+            for: status("main", active: true, used: 0.5, resetIn: 7200, error: .rateLimited),
+            now: Self.now)
+        #expect(line == "Claude Code main | ACTIVE | Weekly 50% (resets in 2h 0m) | error: Rate limited — retrying")
     }
 
     @Test("plans Claude and Codex independently")

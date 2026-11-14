@@ -87,6 +87,40 @@ struct SettingsView: View {
                 }
             }
 
+            group("Codex Pacing") {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pace Codex to each reset")
+                            .font(.system(size: 12))
+                        Text("Uses the account whose week resets soonest, and turns on Fast mode for new sessions when your pace would leave allowance unused at the reset.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Pace Codex to each reset", isOn: $model.preferences.codexPacingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                if model.preferences.codexPacingEnabled {
+                    Divider().padding(.leading, 12)
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: model.codexFastModeOn ? "hare.fill" : "tortoise")
+                            .foregroundStyle(model.codexFastModeOn ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        Text(model.pacingExplanation ?? "Checking your Codex pace…")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                }
+            }
+
             group("Live Sessions") {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {

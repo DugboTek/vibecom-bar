@@ -193,6 +193,32 @@ public enum RelayArguments {
         return nil
     }
 
+    /// A non-interactive run (`codex exec`, `claude -p`) answers one prompt
+    /// and exits, and its next run starts on whatever login is current. It
+    /// must never be handed off: resuming it would turn a scripted job into an
+    /// interactive session with no terminal.
+    public static func isOneShot(provider: Provider, arguments: [String]) -> Bool {
+        switch provider {
+        case .claude:
+            return arguments.contains { $0 == "-p" || $0 == "--print" || $0.hasPrefix("--print=") }
+        case .codex:
+            let valued: Set<String> = ["-c", "--config", "-m", "--model", "-p", "--profile", "-s",
+                "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval", "-i", "--image",
+                "--enable", "--disable", "--local-provider"]
+            var index = 0
+            while index < arguments.count {
+                let argument = arguments[index]
+                if argument == "--" { return false }
+                if argument.hasPrefix("-") {
+                    index += valued.contains(argument) ? 2 : 1
+                    continue
+                }
+                return argument == "exec" || argument == "e"
+            }
+            return false
+        }
+    }
+
     public static func resume(
         provider: Provider, sessionID: String, original: [String]
     ) -> [String] {
@@ -260,15 +286,18 @@ public struct RelayController: @unchecked Sendable {
     private let runtimeDirectory: URL
     private let signal: @Sendable (Int32, Int32) -> Int32
     private let isRelayProcess: @Sendable (Int32) -> Bool
+    private let processArguments: @Sendable (Int32) -> [String]?
 
     public init(
         runtimeDirectory: URL = RelayPaths.runtimeDirectory,
         signal: @escaping @Sendable (Int32, Int32) -> Int32 = { kill($0, $1) },
-        isRelayProcess: @escaping @Sendable (Int32) -> Bool = Self.processIsRelay
+        isRelayProcess: @escaping @Sendable (Int32) -> Bool = Self.processIsRelay,
+        processArguments: @escaping @Sendable (Int32) -> [String]? = Self.processArguments
     ) {
         self.runtimeDirectory = runtimeDirectory
         self.signal = signal
         self.isRelayProcess = isRelayProcess
+        self.processArguments = processArguments
     }
 
     @discardableResult
@@ -296,6 +325,12 @@ public struct RelayController: @unchecked Sendable {
                 signal(session.relayPID, 0) == 0,
                 isRelayProcess(session.relayPID)
             else { continue }
+            // Scripted runs finish and exit on their own; see isOneShot.
+            if isOneShotSession(session) { continue }
+            // Already there, or already asked: asking again on every refresh
+            // would print "switch queued" into the session each time.
+            if targetKey != nil, session.accountKey == targetKey { continue }
+            if targetKey != nil, session.pendingAccountKey == targetKey { continue }
             let command = RelayCommand(accountKey: targetKey, label: to.label)
             guard (try? RelayFiles.write(
                 command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil else {
@@ -314,6 +349,41 @@ public struct RelayController: @unchecked Sendable {
     private static func sessionPID(from url: URL) -> Int32? {
         guard url.pathExtension == "json" else { return nil }
         return Int32(url.deletingPathExtension().lastPathComponent)
+    }
+
+    /// Read from the live process, so relays started by older builds, which
+    /// do not record it, are covered too.
+    func isOneShotSession(_ session: RelaySession) -> Bool {
+        for pid in [session.childPID, session.relayPID].compactMap({ $0 }) {
+            guard let arguments = processArguments(pid), !arguments.isEmpty else { continue }
+            return RelayArguments.isOneShot(
+                provider: session.provider, arguments: Array(arguments.dropFirst()))
+        }
+        return false
+    }
+
+    /// A process's argv, from the kernel. Nil when it cannot be read.
+    public static func processArguments(_ pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+        let count = buffer.withUnsafeBytes { Int($0.load(as: Int32.self)) }
+        var index = MemoryLayout<Int32>.size
+        // Skip the executable path and the padding after it.
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+        var arguments: [String] = []
+        while arguments.count < count, index < size {
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            arguments.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        return arguments
     }
 
     public static func processIsRelay(_ pid: Int32) -> Bool {

@@ -50,6 +50,12 @@ final class AppModel {
     /// Where CLAUDE_CODE_OAUTH_TOKEN is set; Claude sessions started with it
     /// ignore every switch.
     private(set) var claudeTokenOverrideSources: [String] = ClaudeTokenOverride.sources()
+    /// Where Codex pacing stands: the projection behind the Fast mode choice.
+    private(set) var pacingExplanation: String?
+    /// Whether Vibecom has Fast mode on for new Codex sessions right now.
+    private(set) var codexFastModeOn = false
+    /// Codex sessions spending purchased credits on a used-up account.
+    private(set) var creditBurnWarning: String?
     var page: Page = .accounts
 
     var preferences: Preferences {
@@ -57,6 +63,15 @@ final class AppModel {
             guard preferences != oldValue else { return }
             try? preferencesStore.save(preferences)
             updateAppNapExemption()
+            if oldValue.codexPacingEnabled && !preferences.codexPacingEnabled {
+                applyCodexSpeed(fast: false)
+                pacingExplanation = nil
+            }
+            if !oldValue.codexPacingEnabled && preferences.codexPacingEnabled {
+                // Turning pacing on again hands the setting back to it.
+                pacingState.speed.pausedForUser = false
+                try? pacingStore.save(pacingState)
+            }
             if !preferences.autoSwapEnabled {
                 autoSwapAttempts.removeAll()
                 autoSwapActivity = nil
@@ -92,6 +107,15 @@ final class AppModel {
     /// Keeps App Nap from stretching the refresh timer while auto swap is on;
     /// a napping menu bar app can otherwise go many minutes between checks.
     private var autoSwapActivityToken: NSObjectProtocol?
+    private let pacingStore: CodexPacingStore
+    private var pacingState: CodexPacingState
+    private let speedController: CodexSpeedController
+    private let creditBurnDetector = CreditBurnDetector()
+    /// Moves to a sooner-resetting account are retried on a cooldown too.
+    private var rebalanceAttempts = AutoSwapAttempts()
+    /// When each account's credit burn was last announced.
+    private var creditBurnAnnounced: [String: Date] = [:]
+    private var terminationObserver: NSObjectProtocol?
 
     init() {
         let support = FileManager.default
@@ -120,6 +144,11 @@ final class AppModel {
         preferencesStore = PreferencesStore(
             files: files, url: support.appendingPathComponent("preferences.json"))
         preferences = preferencesStore.load()
+        pacingStore = CodexPacingStore(
+            files: files, url: support.appendingPathComponent("codex-pacing.json"))
+        pacingState = pacingStore.load()
+        speedController = CodexSpeedController(
+            files: files, configURL: CodexSpeedController.defaultConfigURL)
         let executableDirectory = Bundle.main.executableURL?.deletingLastPathComponent()
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         let resources = Bundle.main.resourceURL ?? executableDirectory
@@ -128,6 +157,14 @@ final class AppModel {
             claudePlugin: resources.appendingPathComponent(
                 "VibecomRelayClaudePlugin", isDirectory: true))
         relayIsInstalled = Provider.allCases.contains(where: relayInstaller.isInstalled)
+        codexFastModeOn = pacingState.speed.managing
+        // Fast mode is only on while Vibecom is watching the pace. Put the
+        // Codex config back when the app quits.
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyCodexSpeed(fast: false) }
+        }
         if preferences.liveRelayEnabled {
             repairRelayIfNeeded()
         }
@@ -327,8 +364,11 @@ final class AppModel {
         async let refreshedStanding = fetchVibecomStanding()
         let previous = statuses
         let current = await monitor.refreshAll()
-        let final = await autoSwapIfNeeded(current)
+        let swapped = await autoSwapIfNeeded(current)
+        let final = await paceCodex(swapped)
         statuses = final
+        handOffSessionsOnSpentAccounts(final)
+        await checkCreditBurn(final)
         if let refreshedStanding = await refreshedStanding {
             vibecomStanding = refreshedStanding
         }
@@ -403,6 +443,134 @@ final class AppModel {
         return switched ? await monitor.refreshAll() : current
     }
 
+    // MARK: - Codex pacing
+
+    /// Records the reading, moves new sessions to the running window that
+    /// resets soonest, and turns Fast mode on or off from the projected pace.
+    private func paceCodex(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let now = Date()
+        pacingState.history.record(current, fast: pacingState.speed.managing, at: now)
+        defer { try? pacingStore.save(pacingState) }
+        guard preferences.codexPacingEnabled else {
+            if pacingState.speed.managing { applyCodexSpeed(fast: false) }
+            pacingExplanation = nil
+            return current
+        }
+
+        var result = current
+        if let decision = CodexRebalancer.decision(in: current, now: now),
+            rebalanceAttempts.shouldAttempt(decision, now: now)
+        {
+            rebalanceAttempts.record(decision, at: now)
+            activityLog.record(
+                "Pacing: Codex \(decision.from.label) → \(decision.to.label), whose week resets sooner.")
+            do {
+                try await monitor.activate(decision.to)
+                autoSwapActivity = "New Codex sessions use \(decision.to.label), whose week resets sooner."
+                autoSwapActivityIsFailure = false
+                result = await monitor.refreshAll()
+            } catch {
+                activityLog.record("Pacing switch failed: \(Self.describeSwitchFailure(error)) [\(error)]")
+            }
+        }
+
+        guard !pacingState.speed.pausedForUser else {
+            pacingExplanation =
+                "You changed Codex's service_tier yourself, so pacing leaves it alone. Turn pacing off and on to hand it back."
+            return result
+        }
+        let plan = CodexPacer.plan(
+            statuses: result, rate: pacingState.history.standardRate(now: now),
+            currentlyFast: pacingState.speed.managing, now: now)
+        pacingExplanation = plan.explanation
+        activityLog.record(plan.explanation)
+        applyCodexSpeed(fast: plan.fast)
+        return result
+    }
+
+    private func applyCodexSpeed(fast: Bool) {
+        do {
+            switch try speedController.apply(fast: fast, state: &pacingState.speed) {
+            case .unchanged:
+                break
+            case .enabledFast:
+                activityLog.record("Pacing: Fast mode on for new Codex sessions (service_tier = \"fast\").")
+            case .restored:
+                activityLog.record("Pacing: Fast mode off; Codex config restored.")
+            case .userTookOver(let value):
+                activityLog.record(
+                    "Pacing: service_tier was changed outside vibecom bar (now \(value ?? "unset")); leaving it alone.")
+                pacingExplanation =
+                    "You changed Codex's service_tier yourself, so pacing leaves it alone. Turn pacing off and on to hand it back."
+            }
+        } catch {
+            activityLog.record("Pacing: couldn't update the Codex config: \(error)")
+        }
+        codexFastModeOn = pacingState.speed.managing
+        try? pacingStore.save(pacingState)
+    }
+
+    // MARK: - Credit guard
+
+    /// A used-up account that is no longer the active one never triggers an
+    /// auto swap, so sessions still running on it were never asked to move
+    /// and went on spending credits. Ask them to move to the active account.
+    private func handOffSessionsOnSpentAccounts(_ current: [AccountStatus]) {
+        guard preferences.autoSwapEnabled, preferences.liveRelayEnabled else { return }
+        for provider in Provider.allCases where relayInstaller.isInstalled(provider) {
+            let accounts = current.filter { $0.account.provider == provider }
+            guard let active = accounts.first(where: \.isActive), !AutoSwapPlanner.isNearLimit(active)
+            else { continue }
+            for spent in accounts where !spent.isActive && AutoSwapPlanner.isNearLimit(spent) {
+                let count = relayController.queueHandoff(from: spent.account, to: active.account)
+                guard count > 0 else { continue }
+                activityLog.record(
+                    "Live Handoff: \(count) \(provider.displayName) session\(count == 1 ? " is" : "s are") still on spent \(spent.account.label); moving to \(active.account.label) after the current turn.")
+                autoSwapActivity = "Moving \(count) \(provider.displayName) session\(count == 1 ? "" : "s") off \(spent.account.label), which is used up."
+                autoSwapActivityIsFailure = false
+            }
+        }
+    }
+
+    private func checkCreditBurn(_ current: [AccountStatus]) async {
+        // Reads the end of every active transcript; keep it off the main thread.
+        let detector = creditBurnDetector
+        let burns = await Task.detached(priority: .utility) {
+            detector.burns(statuses: current)
+        }.value
+        guard !burns.isEmpty else {
+            creditBurnWarning = nil
+            return
+        }
+        let roomy = current
+            .filter { $0.account.provider == .codex && !AutoSwapPlanner.isNearLimit($0) && $0.error == nil }
+            .min { ($0.headline?.usedFraction ?? 1) < ($1.headline?.usedFraction ?? 1) }
+        let destination = roomy.map { " \($0.account.label) still has room." } ?? ""
+        let lines = burns.map { burn -> String in
+            let who = burn.accountLabel ?? "a used-up account"
+            let sessions = "\(burn.sessions) Codex session\(burn.sessions == 1 ? "" : "s")"
+            return "\(sessions) on \(who) spent \(Self.creditsText(burn.creditsSpent)) credits in the last hour"
+        }
+        creditBurnWarning =
+            "Codex is paying with credits: \(lines.joined(separator: "; ")). That account's weekly allowance is used up.\(destination) Interactive sessions move after their current turn; quit scripted runs (codex exec) or let them finish."
+        let now = Date()
+        for burn in burns {
+            let key = burn.accountID?.uuidString ?? "unknown"
+            activityLog.record(
+                "Credit guard: \(burn.sessions) session(s) on \(burn.accountLabel ?? "an unknown account") spent \(Self.creditsText(burn.creditsSpent)) credits: \(burn.sessionFiles.map(\.lastPathComponent).joined(separator: ", "))")
+            if let last = creditBurnAnnounced[key], now.timeIntervalSince(last) < 3600 { continue }
+            creditBurnAnnounced[key] = now
+            post(
+                id: "credit-burn-\(key)-\(Int(now.timeIntervalSince1970))",
+                title: "Codex is spending credits",
+                body: "\(burn.sessions) session\(burn.sessions == 1 ? "" : "s") on \(burn.accountLabel ?? "a used-up account") spent \(Self.creditsText(burn.creditsSpent)) credits.\(destination)")
+        }
+    }
+
+    private static func creditsText(_ credits: Double) -> String {
+        credits.formatted(.number.precision(.fractionLength(0)))
+    }
+
     private func fetchVibecomStanding() async -> VibecomStanding? {
         guard let vibecomProfile else { return nil }
         return try? await vibecomStandingService.fetch(vibecomProfile)
@@ -457,6 +625,9 @@ final class AppModel {
     }
 
     func dismissSwitchFailure() { switchFailure = nil }
+
+    /// Hidden until the next reading still finds credits being spent.
+    func dismissCreditBurnWarning() { creditBurnWarning = nil }
 
     func revealActivityLog() {
         NSWorkspace.shared.activateFileViewerSelecting([activityLog.url])
