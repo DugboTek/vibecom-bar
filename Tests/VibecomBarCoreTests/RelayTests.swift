@@ -341,4 +341,81 @@ struct RelayTests {
         { _ = kill(child, SIGTERM) }
         process.waitUntilExit()
     }
+
+    @Test("moving a Claude session started with CLAUDE_CODE_OAUTH_TOKEN drops the token")
+    func tokenSessionMovesOffTheToken() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = root.appendingPathComponent("runtime", isDirectory: true)
+        let log = root.appendingPathComponent("launches.txt")
+        let fake = root.appendingPathComponent("fake-claude")
+        let relay = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/debug/VibecomRelay")
+        guard FileManager.default.isExecutableFile(atPath: relay.path) else { return }
+        let shim = root.appendingPathComponent("claude")
+        try FileManager.default.createSymbolicLink(at: shim, withDestinationURL: relay)
+        let script = """
+        #!/bin/sh
+        printf 'token=%s\\n' "${CLAUDE_CODE_OAUTH_TOKEN:-none}" >> "$VIBECOM_TEST_LOG"
+        trap 'exit 0' TERM
+        while :; do sleep 0.05; done
+        """
+        try Data(script.utf8).write(to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+
+        let process = Process()
+        process.executableURL = shim
+        process.arguments = ["--resume", "old-session"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["VIBECOM_RELAY_RUNTIME_DIR"] = runtime.path
+        environment["VIBECOM_RELAY_ORIGINAL"] = fake.path
+        environment["VIBECOM_TEST_LOG"] = log.path
+        environment["CLAUDE_CODE_OAUTH_TOKEN"] = "test-token"
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let relayPID = process.processIdentifier
+        func lines() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        func session() -> RelaySession? {
+            try? RelayFiles.read(RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+        }
+        defer {
+            if let child = session()?.childPID { _ = kill(child, SIGTERM) }
+            _ = kill(relayPID, SIGTERM)
+            process.waitUntilExit()
+        }
+
+        try await waitUntil { session() != nil && lines().count == 1 }
+        #expect(lines() == ["token=test-token"])
+        #expect(session()?.usesTokenOverride == true)
+        #expect(session()?.accountKey == nil)
+
+        try RelayFiles.write(
+            RelayCommand(accountKey: "next", label: "next@example.com"),
+            to: RelayPaths.command(relayPID, in: runtime))
+        #expect(kill(relayPID, SIGUSR1) == 0)
+        let boundary = Process()
+        boundary.executableURL = relay
+        boundary.arguments = ["boundary", "claude", "idle"]
+        var boundaryEnvironment = environment
+        boundaryEnvironment["VIBECOM_RELAY_PID"] = String(relayPID)
+        boundary.environment = boundaryEnvironment
+        let input = Pipe()
+        boundary.standardInput = input
+        boundary.standardOutput = FileHandle.nullDevice
+        boundary.standardError = FileHandle.nullDevice
+        try boundary.run()
+        input.fileHandleForWriting.write(Data("{\"session_id\":\"session-7\"}".utf8))
+        try input.fileHandleForWriting.close()
+        boundary.waitUntilExit()
+
+        try await waitUntil { lines().count >= 2 && session()?.usesTokenOverride == false }
+        #expect(lines()[1] == "token=none")
+        #expect(session()?.accountKey == "next")
+    }
 }

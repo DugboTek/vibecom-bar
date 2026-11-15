@@ -12,12 +12,17 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
     public var pendingAccountKey: String?
     public var pendingLabel: String?
     public var updatedAt: Date
+    /// True while the session runs on CLAUDE_CODE_OAUTH_TOKEN instead of the
+    /// Keychain login; its account is then unknown. The relay drops the token
+    /// when it moves the session. Nil from relays that predate this field,
+    /// which cannot drop it.
+    public var usesTokenOverride: Bool?
 
     public init(
         relayPID: Int32, childPID: Int32? = nil, provider: Provider,
         accountKey: String? = nil, sessionID: String? = nil, isIdle: Bool = false,
         pendingAccountKey: String? = nil, pendingLabel: String? = nil,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(), usesTokenOverride: Bool? = nil
     ) {
         self.relayPID = relayPID
         self.childPID = childPID
@@ -28,6 +33,7 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
         self.pendingAccountKey = pendingAccountKey
         self.pendingLabel = pendingLabel
         self.updatedAt = updatedAt
+        self.usesTokenOverride = usesTokenOverride
     }
 }
 
@@ -287,32 +293,72 @@ public struct RelayController: @unchecked Sendable {
     private let signal: @Sendable (Int32, Int32) -> Int32
     private let isRelayProcess: @Sendable (Int32) -> Bool
     private let processArguments: @Sendable (Int32) -> [String]?
+    private let processHasTokenOverride: @Sendable (Int32) -> Bool
 
     public init(
         runtimeDirectory: URL = RelayPaths.runtimeDirectory,
         signal: @escaping @Sendable (Int32, Int32) -> Int32 = { kill($0, $1) },
         isRelayProcess: @escaping @Sendable (Int32) -> Bool = Self.processIsRelay,
-        processArguments: @escaping @Sendable (Int32) -> [String]? = Self.processArguments
+        processArguments: @escaping @Sendable (Int32) -> [String]? = Self.processArguments,
+        processHasTokenOverride: @escaping @Sendable (Int32) -> Bool = {
+            Self.processEnvironmentNames($0)?.contains(ClaudeTokenOverride.variable) == true
+        }
     ) {
         self.runtimeDirectory = runtimeDirectory
         self.signal = signal
         self.isRelayProcess = isRelayProcess
         self.processArguments = processArguments
+        self.processHasTokenOverride = processHasTokenOverride
     }
 
-    @discardableResult
-    public func queueHandoff(from: StoredAccount?, to: StoredAccount) -> Int {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: runtimeDirectory, includingPropertiesForKeys: nil)
-        else { return 0 }
+    /// Claude sessions running on CLAUDE_CODE_OAUTH_TOKEN. Switching the
+    /// Keychain login never reaches them. `movable` ones run under a relay
+    /// that drops the token when it moves the session; `stranded` ones run
+    /// under an older relay that cannot, so only a restart in a shell without
+    /// the token moves them.
+    public func tokenOverrideSessions() -> (movable: Int, stranded: Int) {
+        var movable = 0
+        var stranded = 0
+        for (_, session) in liveSessions() where hasTokenOverride(session) {
+            if session.usesTokenOverride == true { movable += 1 } else { stranded += 1 }
+        }
+        return (movable, stranded)
+    }
 
-        let sourceKey = Self.accountKey(for: from)
+    /// Moves Claude sessions that run on CLAUDE_CODE_OAUTH_TOKEN to `to` after
+    /// their current turn. Their account is unknown, so this is the only way
+    /// account switching can reach them.
+    @discardableResult
+    public func queueTokenHandoff(to: StoredAccount) -> Int {
+        guard to.provider == .claude else { return 0 }
         let targetKey = Self.accountKey(for: to)
         var count = 0
+        for (url, session) in liveSessions() where session.usesTokenOverride == true {
+            guard hasTokenOverride(session), !isOneShotSession(session) else { continue }
+            if targetKey != nil, session.pendingAccountKey == targetKey { continue }
+            if send(to: to, key: targetKey, session: session, url: url) { count += 1 }
+        }
+        return count
+    }
+
+    /// Whether the session's Claude process runs on the token. The child is
+    /// checked, not the relay: a relay that moved its session keeps the
+    /// variable itself but no longer passes it on.
+    func hasTokenOverride(_ session: RelaySession) -> Bool {
+        guard session.provider == .claude else { return false }
+        if session.usesTokenOverride == false { return false }
+        return processHasTokenOverride(session.childPID ?? session.relayPID)
+    }
+
+    /// Live relay sessions. A relay that is gone, or whose PID now belongs to
+    /// something else, leaves its files behind; clearing them keeps scans small.
+    private func liveSessions() -> [(URL, RelaySession)] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: runtimeDirectory, includingPropertiesForKeys: nil)
+        else { return [] }
+        var result: [(URL, RelaySession)] = []
         for url in entries where Self.sessionPID(from: url) != nil {
-            guard var session = try? RelayFiles.read(RelaySession.self, from: url) else { continue }
-            // A relay that is gone, or whose PID now belongs to something
-            // else, leaves its files behind; clearing them keeps this scan small.
+            guard let session = try? RelayFiles.read(RelaySession.self, from: url) else { continue }
             guard signal(session.relayPID, 0) == 0, isRelayProcess(session.relayPID) else {
                 for stale in [url, RelayPaths.command(session.relayPID, in: runtimeDirectory),
                               RelayPaths.event(session.relayPID, in: runtimeDirectory)] {
@@ -320,28 +366,44 @@ public struct RelayController: @unchecked Sendable {
                 }
                 continue
             }
+            result.append((url, session))
+        }
+        return result
+    }
+
+    private func send(to: StoredAccount, key: String?, session: RelaySession, url: URL) -> Bool {
+        var session = session
+        let command = RelayCommand(accountKey: key, label: to.label)
+        guard (try? RelayFiles.write(
+            command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil else {
+            return false
+        }
+        session.pendingAccountKey = key
+        session.pendingLabel = to.label
+        session.updatedAt = Date()
+        try? RelayFiles.write(session, to: url)
+        return signal(session.relayPID, SIGUSR1) == 0
+    }
+
+    @discardableResult
+    public func queueHandoff(from: StoredAccount?, to: StoredAccount) -> Int {
+        let sourceKey = Self.accountKey(for: from)
+        let targetKey = Self.accountKey(for: to)
+        var count = 0
+        for (url, session) in liveSessions() {
             guard session.provider == to.provider,
-                sourceKey == nil || session.accountKey == sourceKey,
-                signal(session.relayPID, 0) == 0,
-                isRelayProcess(session.relayPID)
+                sourceKey == nil || session.accountKey == sourceKey
             else { continue }
             // Scripted runs finish and exit on their own; see isOneShot.
             if isOneShotSession(session) { continue }
+            // A token session's account is unknown (older relays recorded the
+            // Keychain login instead); queueTokenHandoff handles those.
+            if hasTokenOverride(session) { continue }
             // Already there, or already asked: asking again on every refresh
             // would print "switch queued" into the session each time.
             if targetKey != nil, session.accountKey == targetKey { continue }
             if targetKey != nil, session.pendingAccountKey == targetKey { continue }
-            let command = RelayCommand(accountKey: targetKey, label: to.label)
-            guard (try? RelayFiles.write(
-                command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil else {
-                continue
-            }
-            session.pendingAccountKey = targetKey
-            session.pendingLabel = to.label
-            session.updatedAt = Date()
-            try? RelayFiles.write(session, to: url)
-            guard signal(session.relayPID, SIGUSR1) == 0 else { continue }
-            count += 1
+            if send(to: to, key: targetKey, session: session, url: url) { count += 1 }
         }
         return count
     }
@@ -364,6 +426,21 @@ public struct RelayController: @unchecked Sendable {
 
     /// A process's argv, from the kernel. Nil when it cannot be read.
     public static func processArguments(_ pid: Int32) -> [String]? {
+        processArgumentsAndEnvironment(pid)?.arguments
+    }
+
+    /// The names of a process's environment variables, never their values.
+    /// Nil when it cannot be read (another user's process, or gone).
+    public static func processEnvironmentNames(_ pid: Int32) -> Set<String>? {
+        guard let environment = processArgumentsAndEnvironment(pid)?.environment else { return nil }
+        return Set(environment.compactMap { entry in
+            entry.firstIndex(of: "=").map { String(entry[..<$0]) }
+        })
+    }
+
+    private static func processArgumentsAndEnvironment(_ pid: Int32)
+        -> (arguments: [String], environment: [String])?
+    {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
@@ -371,19 +448,31 @@ public struct RelayController: @unchecked Sendable {
         }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
-        let count = buffer.withUnsafeBytes { Int($0.load(as: Int32.self)) }
+        return parseProcArgs(Array(buffer.prefix(size)))
+    }
+
+    /// KERN_PROCARGS2 layout: argc, the executable path, padding, then argc
+    /// argument strings followed by the environment, each NUL-terminated and
+    /// ending at an empty string.
+    static func parseProcArgs(_ buffer: [UInt8]) -> (arguments: [String], environment: [String])? {
+        let size = buffer.count
+        guard size > MemoryLayout<Int32>.size else { return nil }
+        let count = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
         var index = MemoryLayout<Int32>.size
         // Skip the executable path and the padding after it.
         while index < size, buffer[index] != 0 { index += 1 }
         while index < size, buffer[index] == 0 { index += 1 }
-        var arguments: [String] = []
-        while arguments.count < count, index < size {
+        var strings: [String] = []
+        while index < size {
             let start = index
             while index < size, buffer[index] != 0 { index += 1 }
-            arguments.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            if index == start, strings.count >= count { break }
+            strings.append(String(decoding: buffer[start..<index], as: UTF8.self))
             index += 1
         }
-        return arguments
+        let arguments = Array(strings.prefix(count))
+        let environment = Array(strings.dropFirst(count)).filter { $0.contains("=") }
+        return (arguments, environment)
     }
 
     public static func processIsRelay(_ pid: Int32) -> Bool {
@@ -671,11 +760,15 @@ public enum ClaudeTokenOverride {
 
     public static func sources(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        tmuxHasIt: () -> Bool = tmuxGlobalEnvironmentHasToken
     ) -> [String] {
         var found: [String] = []
         if environment[variable]?.isEmpty == false {
             found.append("the login session (launchctl), so apps opened from the Dock inherit it")
+        }
+        if tmuxHasIt() {
+            found.append("the tmux server's environment, so every new tmux window inherits it")
         }
         for name in profiles {
             guard let text = try? String(contentsOf: home.appendingPathComponent(name), encoding: .utf8)
@@ -690,4 +783,28 @@ public enum ClaudeTokenOverride {
         }
         return found
     }
+
+    /// A tmux server keeps the environment of the shell that started it, so a
+    /// token removed from the shell profile lives on in every new tmux window
+    /// (and in apps that run their sessions in tmux) until the server exits.
+    public static func tmuxGlobalEnvironmentHasToken() -> Bool {
+        let candidates = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+        guard let tmux = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tmux)
+        process.arguments = ["show-environment", "-g", variable]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return false }
+        // Only the name is inspected; the value is never kept.
+        return String(decoding: data.prefix(variable.count + 1), as: UTF8.self) == "\(variable)="
+    }
+
+    /// The command that clears it from a running tmux server.
+    public static let tmuxFix = "tmux set-environment -g -u \(variable)"
 }

@@ -36,6 +36,14 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Claude sessions started with `CLAUDE_CODE_OAUTH_TOKEN` never auto swapped:
+  the token overrides the Keychain login, so they stayed on the token's
+  account after it was used up, and the relay wrongly recorded them as being
+  on the Keychain login. The relay now records them as running on a token,
+  and with auto swap and Live Handoff on, moves them to the active account
+  after their current turn, restarting Claude without the token. Settings
+  also reports a tmux server that still hands the token to new windows, and
+  counts sessions from older relays that only a restart can move.
 - Sessions still running on a used-up account that was no longer the active
   one were never asked to move, because only an auto swap of the active
   account queued a handoff. They kept going and spent credits. With auto swap

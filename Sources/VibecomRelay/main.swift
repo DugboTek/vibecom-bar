@@ -12,17 +12,29 @@ private final class RelayRuntime: @unchecked Sendable {
     var pending: RelayCommand?
     var shouldResume = false
     let claudePlugin: URL?
+    /// Started with CLAUDE_CODE_OAUTH_TOKEN, so the child runs on that
+    /// token's account rather than the Keychain login.
+    let startedWithToken: Bool
+    /// Set once Vibecom moves the session: from then on the child runs
+    /// without the token, on the login Vibecom switched to.
+    var dropsToken = false
 
     init(provider: Provider, arguments: [String], executable: URL, claudePlugin: URL?) {
         self.provider = provider
         self.originalArguments = arguments
         self.executable = executable
         self.claudePlugin = claudePlugin
+        self.startedWithToken = provider == .claude
+            && ProcessInfo.processInfo.environment[ClaudeTokenOverride.variable]?.isEmpty == false
         self.session = RelaySession(
             relayPID: relayPID, provider: provider,
-            accountKey: Self.currentAccountKey(provider: provider),
-            sessionID: RelayArguments.sessionID(provider: provider, arguments: arguments))
+            // The token's account is unknown; the Keychain login is not it.
+            accountKey: startedWithToken ? nil : Self.currentAccountKey(provider: provider),
+            sessionID: RelayArguments.sessionID(provider: provider, arguments: arguments),
+            usesTokenOverride: startedWithToken)
     }
+
+    private var runsOnToken: Bool { startedWithToken && !dropsToken }
 
     func start() throws {
         try RelayFiles.write(session, to: RelayPaths.session(relayPID))
@@ -35,6 +47,7 @@ private final class RelayRuntime: @unchecked Sendable {
         process.arguments = injected(arguments)
         var environment = ProcessInfo.processInfo.environment
         environment["VIBECOM_RELAY_PID"] = String(relayPID)
+        if dropsToken { environment.removeValue(forKey: ClaudeTokenOverride.variable) }
         process.environment = environment
         process.standardInput = FileHandle.standardInput
         process.standardOutput = FileHandle.standardOutput
@@ -52,7 +65,9 @@ private final class RelayRuntime: @unchecked Sendable {
             _ = kill(process.processIdentifier, SIGCONT)
         }
         session.childPID = process.processIdentifier
-        session.accountKey = pending?.accountKey ?? Self.currentAccountKey(provider: provider)
+        session.accountKey = pending?.accountKey
+            ?? (runsOnToken ? nil : Self.currentAccountKey(provider: provider))
+        session.usesTokenOverride = runsOnToken
         session.updatedAt = Date()
         try RelayFiles.write(session, to: RelayPaths.session(relayPID))
     }
@@ -110,6 +125,9 @@ private final class RelayRuntime: @unchecked Sendable {
             exit(status)
         }
         shouldResume = false
+        // Moving the session means using the login Vibecom switched to; a
+        // token left in the environment would keep it on the old account.
+        dropsToken = true
         let arguments = RelayArguments.resume(
             provider: provider, sessionID: sessionID, original: originalArguments)
         do {
@@ -190,8 +208,10 @@ private enum RelayMain {
             ProcessInfo.processInfo.environment["CLAUDE_CODE_OAUTH_TOKEN"]?.isEmpty == false
         {
             fputs(
-                "Vibecom Relay: CLAUDE_CODE_OAUTH_TOKEN is set, so this session ignores account "
-                    + "switching. Remove it from your shell profile and launchctl.\n", stderr)
+                "Vibecom Relay: CLAUDE_CODE_OAUTH_TOKEN is set, so this session runs on that "
+                    + "token's account. With auto swap on, Vibecom moves it to your active account "
+                    + "after a turn. Remove the token from your shell profile, launchctl and tmux.\n",
+                stderr)
         }
         let runtime = RelayRuntime(
             provider: provider, arguments: arguments,

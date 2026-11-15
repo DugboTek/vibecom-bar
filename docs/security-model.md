@@ -44,6 +44,18 @@ session transcripts (`~/.codex/sessions`) changed in the last 15 minutes and
 parses only the `rate_limits` readings: used percentage, reset time, and
 credit balance. Conversation content is not parsed, stored, or sent anywhere.
 
+### `CLAUDE_CODE_OAUTH_TOKEN` sessions
+
+Claude Code prefers `CLAUDE_CODE_OAUTH_TOKEN` over its Keychain login, so a
+session started with it ignores every switch. To find such sessions, vibecom
+bar reads the *names* of the environment variables of Claude processes running
+under the relay (from the kernel, like `ps`), and runs
+`tmux show-environment -g CLAUDE_CODE_OAUTH_TOKEN` to see whether a tmux
+server still hands the token to new windows. Token values are never stored,
+logged, or compared. When the relay moves such a session, it restarts Claude
+without the variable, so the session continues on the Keychain login vibecom
+bar switched to; the token itself is left untouched.
+
 ## Why Claude keeps ownership
 
 macOS Keychain associates an item with trusted applications. If vibecom bar

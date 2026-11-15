@@ -50,6 +50,9 @@ final class AppModel {
     /// Where CLAUDE_CODE_OAUTH_TOKEN is set; Claude sessions started with it
     /// ignore every switch.
     private(set) var claudeTokenOverrideSources: [String] = ClaudeTokenOverride.sources()
+    /// Running Claude sessions on CLAUDE_CODE_OAUTH_TOKEN that only a restart
+    /// can move: their relay predates dropping the token.
+    private(set) var strandedTokenSessions = 0
     /// Where Codex pacing stands: the projection behind the Fast mode choice.
     private(set) var pacingExplanation: String?
     /// Whether Vibecom has Fast mode on for new Codex sessions right now.
@@ -361,6 +364,12 @@ final class AppModel {
 
         repairRelayIfNeeded()
         claudeTokenOverrideSources = ClaudeTokenOverride.sources()
+        let tokenSessions = relayController.tokenOverrideSessions()
+        if tokenSessions.stranded != strandedTokenSessions, tokenSessions.stranded > 0 {
+            activityLog.record(
+                "\(tokenSessions.stranded) running Claude session\(tokenSessions.stranded == 1 ? " was" : "s were") started with CLAUDE_CODE_OAUTH_TOKEN by an older relay; they stay on that token's account until restarted.")
+        }
+        strandedTokenSessions = tokenSessions.stranded
         async let refreshedStanding = fetchVibecomStanding()
         let previous = statuses
         let current = await monitor.refreshAll()
@@ -521,6 +530,17 @@ final class AppModel {
             let accounts = current.filter { $0.account.provider == provider }
             guard let active = accounts.first(where: \.isActive), !AutoSwapPlanner.isNearLimit(active)
             else { continue }
+            if provider == .claude {
+                // Their account is unknown, so no switch ever reaches them;
+                // auto swap means the active account is the one to use.
+                let count = relayController.queueTokenHandoff(to: active.account)
+                if count > 0 {
+                    activityLog.record(
+                        "Live Handoff: \(count) Claude session\(count == 1 ? " runs" : "s run") on CLAUDE_CODE_OAUTH_TOKEN; moving to \(active.account.label) after the current turn.")
+                    autoSwapActivity = "Moving \(count) Claude session\(count == 1 ? "" : "s") off CLAUDE_CODE_OAUTH_TOKEN to \(active.account.label)."
+                    autoSwapActivityIsFailure = false
+                }
+            }
             for spent in accounts where !spent.isActive && AutoSwapPlanner.isNearLimit(spent) {
                 let count = relayController.queueHandoff(from: spent.account, to: active.account)
                 guard count > 0 else { continue }

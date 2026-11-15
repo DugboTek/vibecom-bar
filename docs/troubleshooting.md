@@ -62,11 +62,23 @@ session did not move:
 - **Live Handoff is off** — turn it on in Settings. Only sessions started after
   it is on go through the relay; resume older ones with **Adopt an existing
   session**.
-- **`CLAUDE_CODE_OAUTH_TOKEN` is set** — Claude Code then uses that token and
-  ignores the Keychain, so no switch can move the session. Settings shows where
-  it is set. Remove the `export` line from your shell profile, run
-  `launchctl unsetenv CLAUDE_CODE_OAUTH_TOKEN`, then reopen your terminal app
-  (Xirp, Terminal) and start new sessions.
+- **`CLAUDE_CODE_OAUTH_TOKEN` is set** — Claude Code then uses that token's
+  account and ignores the Keychain login, so switching never reaches the
+  session, and it keeps going on the token's account even after that account
+  is used up. Settings shows where the token is set. With auto swap and Live
+  Handoff on, vibecom bar moves these sessions to the active account after
+  their current turn and restarts them without the token. To stop new sessions
+  picking it up:
+  - remove the `export` line from your shell profile;
+  - run `launchctl unsetenv CLAUDE_CODE_OAUTH_TOKEN`;
+  - if you use tmux, or an app that runs sessions in tmux such as Xirp, run
+    `tmux set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN`. A tmux server keeps
+    the environment it was started with, so new windows inherit the token
+    long after it left your profile.
+
+  Sessions started by an older vibecom bar can't drop the token. Settings
+  counts them; exit each one, run `unset CLAUDE_CODE_OAUTH_TOKEN` in that
+  window, then `claude --continue`.
 - A session moves only between turns, after it next goes idle.
 - **It is a scripted run** (`codex exec`, `claude -p`). These are never moved:
   they exit after their turn, and the next run uses the new login.

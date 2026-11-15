@@ -144,11 +144,12 @@ struct SettingsView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
 
-                if !model.claudeTokenOverrideSources.isEmpty {
+                if !model.claudeTokenOverrideSources.isEmpty || model.strandedTokenSessions > 0 {
                     Divider().padding(.leading, 12)
                     Label {
-                        Text("CLAUDE_CODE_OAUTH_TOKEN is set in \(model.claudeTokenOverrideSources.joined(separator: " and ")). Claude sessions started with it stay on that token's account and ignore every switch. Remove it, then start new sessions.")
+                        Text(tokenOverrideMessage)
                             .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
@@ -275,6 +276,23 @@ struct SettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
         }
+    }
+
+    private var tokenOverrideMessage: String {
+        var parts: [String] = []
+        let sources = model.claudeTokenOverrideSources
+        if !sources.isEmpty {
+            var text = "CLAUDE_CODE_OAUTH_TOKEN is set in \(sources.joined(separator: " and ")). Claude sessions started with it run on that token's account, which no switch changes; with auto swap and Live Handoff on, Vibecom moves them to your active account after a turn. Remove it to stop new sessions picking it up."
+            if sources.contains(where: { $0.hasPrefix("the tmux") }) {
+                text += " For tmux: \(ClaudeTokenOverride.tmuxFix)"
+            }
+            parts.append(text)
+        }
+        let stranded = model.strandedTokenSessions
+        if stranded > 0 {
+            parts.append("\(stranded) running Claude session\(stranded == 1 ? " uses" : "s use") the token under an older relay that can't drop it. To move \(stranded == 1 ? "it" : "each one"), exit it, run `unset CLAUDE_CODE_OAUTH_TOKEN` in that window, then `claude --continue`.")
+        }
+        return parts.joined(separator: " ")
     }
 
     private var launchAtLogin: Binding<Bool> {
