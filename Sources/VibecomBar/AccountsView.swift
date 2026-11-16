@@ -123,6 +123,14 @@ private struct AccountRow: View {
             ForEach(resets) { reset in
                 Button(Self.menuTitle(reset)) { pendingReset = reset }
             }
+            if resets.contains(where: { $0.kind == .full }) {
+                Divider()
+                Toggle(
+                    "Use a full reset automatically when every \(status.account.provider.displayName) account is spent",
+                    isOn: Binding(
+                        get: { model.isAutoResetOn(for: status) },
+                        set: { model.setAutoReset($0, for: status) }))
+            }
         } label: {
             if model.resettingAccountID == status.id {
                 ProgressView().controlSize(.mini)

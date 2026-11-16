@@ -13,6 +13,14 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
   reset and a Fable reset); Codex spends the credit that expires first.
   Claude's limit resets are only offered to Claude Code, so Claude usage is
   now read the way Claude Code reads it.
+- **Auto reset, per account.** In an account's reset menu, turn on "Use a
+  full reset automatically when every account is spent". Once every usable
+  account of that provider is at 99.9%, vibecom bar uses a full limit reset
+  (never a Fable reset) on the opted-in account whose weekly reset is
+  furthest away, the reset that expires first, and auto swap moves to it in
+  the same refresh. It waits if that account's week resets within the hour,
+  tries at most once per account every 30 minutes, and logs, notifies and
+  shows what happened.
 - **Pace Codex to each reset** (Settings → Codex Pacing). Codex weekly
   allowance left at a reset is lost, while an untouched account keeps its
   week. With pacing on, new Codex sessions use the account whose running week

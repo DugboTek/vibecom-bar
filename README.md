@@ -56,6 +56,10 @@ limits now. Claude keeps its weekly reset day, so a reset is worth most on the
 account whose next reset is furthest away. Codex spends the reset that expires
 first.
 
+Leaving it running overnight? Turn on auto reset for an account from the same
+menu. When every account is spent, it uses that account's full reset and auto
+swap moves you onto it.
+
 ### Follow your work as it happens
 
 See today's tokens, your live token rate, and estimated API value across both

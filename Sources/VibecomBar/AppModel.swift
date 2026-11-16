@@ -44,6 +44,7 @@ final class AppModel {
     private(set) var switchingAccountID: UUID?
     /// The account whose limit reset is being used right now.
     private(set) var resettingAccountID: UUID?
+    private var autoResetAttempts: [UUID: Date] = [:]
     /// What the last limit reset did, shown until dismissed.
     private(set) var limitResetResult: (message: String, failed: Bool)?
     /// Whether the popover is on screen. Token counting slows down and the
@@ -377,7 +378,8 @@ final class AppModel {
         async let refreshedStanding = fetchVibecomStanding()
         let previous = statuses
         let current = await monitor.refreshAll()
-        let swapped = await autoSwapIfNeeded(current)
+        let afterReset = await autoResetIfNeeded(current)
+        let swapped = await autoSwapIfNeeded(afterReset)
         let final = await paceCodex(swapped)
         statuses = final
         handOffSessionsOnSpentAccounts(final)
@@ -682,6 +684,62 @@ final class AppModel {
     }
 
     func dismissLimitResetResult() { limitResetResult = nil }
+
+    func isAutoResetOn(for status: AccountStatus) -> Bool {
+        preferences.autoResetAccountIDs.contains(status.id)
+    }
+
+    func setAutoReset(_ on: Bool, for status: AccountStatus) {
+        var ids = preferences.autoResetAccountIDs.filter { $0 != status.id }
+        if on { ids.append(status.id) }
+        preferences.autoResetAccountIDs = ids
+        activityLog.record(
+            "Auto reset \(on ? "on" : "off") for \(status.account.provider.displayName) \(status.account.label).")
+    }
+
+    /// When every account of a provider is spent, uses a full limit reset on
+    /// the opted-in account whose weekly reset is furthest away, then reads
+    /// usage again so auto swap can move to it in the same refresh.
+    private func autoResetIfNeeded(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let enabled = Set(preferences.autoResetAccountIDs)
+        guard !enabled.isEmpty else { return current }
+        for line in AutoResetPlanner.explanation(in: current, enabled: enabled) {
+            activityLog.record(line)
+        }
+        var used = false
+        for decision in AutoResetPlanner.decisions(in: current, enabled: enabled) {
+            let account = decision.account
+            // One try per account per half hour: a refused reset is kept, and
+            // asking every minute would only repeat the refusal.
+            if let last = autoResetAttempts[account.id], Date().timeIntervalSince(last) < 30 * 60 {
+                continue
+            }
+            autoResetAttempts[account.id] = Date()
+            let name = "\(account.provider.displayName) \(account.label)"
+            let week = decision.weeklyResetsAt.map {
+                " (its week resets in \(UsageFormatter.countdown(to: $0, from: Date())))"
+            } ?? ""
+            activityLog.record(
+                "Auto reset: every \(account.provider.displayName) account is spent; using a \(decision.reset.shortName) on \(account.label)\(week).")
+            do {
+                let outcome = try await monitor.useLimitReset(decision.reset, on: account)
+                let message = outcome.message(for: account.label)
+                activityLog.record("Auto reset: \(message)")
+                limitResetResult = (message, !outcome.succeeded)
+                post(
+                    id: "auto-reset-\(account.id.uuidString)-\(Date().timeIntervalSince1970)",
+                    title: outcome.succeeded ? "\(account.provider.displayName) limits reset" : "Auto reset didn't run",
+                    body: message)
+                used = used || outcome.succeeded
+            } catch {
+                activityLog.record("Auto reset failed on \(name): \(error)")
+                limitResetResult = (
+                    "Auto reset couldn't use the reset on \(account.label): \(Self.describeSwitchFailure(error)).",
+                    true)
+            }
+        }
+        return used ? await monitor.refreshAll() : current
+    }
 
     /// Hidden until the next reading still finds credits being spent.
     func dismissCreditBurnWarning() { creditBurnWarning = nil }
