@@ -333,6 +333,51 @@ public actor AccountMonitor {
 
     /// Renews an account's token even though it has not expired, for the
     /// "renew now" action and for proving the renewal path works.
+    /// Spends one of `account`'s limit resets. With an empty id, Codex spends
+    /// the credit that expires first. The account is then read fresh on the
+    /// next refresh rather than from the cache.
+    public func useLimitReset(_ reset: LimitReset, on account: StoredAccount) async throws
+        -> LimitResetOutcome
+    {
+        let isActive =
+            ((try? await activator.activeAccountID(for: account.provider)) ?? nil) == account.id
+        let secret = try await vault.secret(for: account.id)
+        let usable = try await renewIfNeeded(secret, for: account, force: false, isActive: isActive)
+        // One id for the click, so a retry after renewing can't spend twice.
+        let requestID = UUID().uuidString.lowercased()
+        defer { lastClean[account.id] = nil }
+        do {
+            return try await spend(reset, on: account, with: usable, requestID: requestID)
+        } catch UsageError.unauthorized {
+            let renewed = try await renewIfNeeded(usable, for: account, force: true, isActive: isActive)
+            return try await spend(reset, on: account, with: renewed, requestID: requestID)
+        }
+    }
+
+    private func spend(
+        _ reset: LimitReset, on account: StoredAccount, with secret: AccountSecret, requestID: String
+    ) async throws -> LimitResetOutcome {
+        switch secret {
+        case .claude(let credentials):
+            var organization = account.identity.organizationUUID
+            if organization == nil {
+                organization = try await usage.fetchProfile(claude: credentials).organizationUUID
+            }
+            guard let organization else { throw AccountError.cannotReadUsage }
+            return try await usage.useLimitReset(
+                claude: credentials, organizationUUID: organization, grantID: reset.id,
+                requestID: requestID)
+        case .codex(let credentials):
+            var creditID: String? = reset.id.isEmpty ? nil : reset.id
+            if creditID == nil {
+                // Spend the credit that would expire first.
+                creditID = (try? await usage.limitResets(codex: credentials))?.first?.id
+            }
+            return try await usage.useLimitReset(
+                codex: credentials, creditID: creditID, requestID: requestID)
+        }
+    }
+
     public func renewCredentials(for account: StoredAccount) async throws {
         let isActive =
             ((try? await activator.activeAccountID(for: account.provider)) ?? nil) == account.id

@@ -48,6 +48,14 @@ the selected account between turns and continue the same conversation. It works
 in Terminal, tmux, and Xirp when they launch through the installed Vibecom
 command. Sessions that were already running when you enabled it stay untouched.
 
+### Use a free limit reset in one click
+
+Claude and Codex sometimes grant one-time limit resets. Each account shows how
+many it holds; click the count, pick one, and confirm to refill that account's
+limits now. Claude keeps its weekly reset day, so a reset is worth most on the
+account whose next reset is furthest away. Codex spends the reset that expires
+first.
+
 ### Follow your work as it happens
 
 See today's tokens, your live token rate, and estimated API value across both

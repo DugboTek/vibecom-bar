@@ -102,6 +102,10 @@ public enum AutoSwapPlanner {
         } else {
             parts.append("no usage")
         }
+        if let resets = status.snapshot?.limitResets, !resets.isEmpty {
+            let total = resets.reduce(0) { $0 + $1.remaining }
+            parts.append("\(total) limit reset\(total == 1 ? "" : "s")")
+        }
         if let error = status.error { parts.append("error: \(error.message)") }
         return parts.joined(separator: " | ")
     }

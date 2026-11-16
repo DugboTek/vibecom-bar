@@ -101,6 +101,14 @@ turns it on only while your pace would otherwise leave allowance unused at
 the reset. Turn the setting off and the original `service_tier` comes back.
 If you set `service_tier` yourself, vibecom bar leaves it alone.
 
+## A limit reset didn't do anything
+
+The banner and the activity log say what the provider answered. "Nothing to
+reset yet" and "can't use a reset until …" mean the reset was **kept**. A
+Claude reset leaves the weekly reset day where it was. A reset on the account
+Claude Code is signed in to uses that login's token; if it has expired,
+run Claude Code once so it renews, then try again.
+
 ## Claude says "Not logged in"
 
 Run `claude auth login`, then use **Add the signed-in account** again. Avoid

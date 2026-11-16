@@ -42,6 +42,10 @@ final class AppModel {
     private(set) var switchFailure: String?
     /// The account a Use click is currently switching to.
     private(set) var switchingAccountID: UUID?
+    /// The account whose limit reset is being used right now.
+    private(set) var resettingAccountID: UUID?
+    /// What the last limit reset did, shown until dismissed.
+    private(set) var limitResetResult: (message: String, failed: Bool)?
     /// Whether the popover is on screen. Token counting slows down and the
     /// ticker stops animating while it is not.
     private(set) var isPopoverShown = false
@@ -645,6 +649,39 @@ final class AppModel {
     }
 
     func dismissSwitchFailure() { switchFailure = nil }
+
+    // MARK: - Limit resets
+
+    /// Spends one of the account's one-time limit resets, then reads usage
+    /// again so the refilled limit shows straight away.
+    func useLimitReset(_ reset: LimitReset, on status: AccountStatus) async {
+        guard resettingAccountID == nil else { return }
+        resettingAccountID = status.id
+        limitResetResult = nil
+        defer { resettingAccountID = nil }
+        let name = "\(status.account.provider.displayName) \(status.account.label)"
+        activityLog.record("Limit reset: using \(reset.title) on \(name).")
+        do {
+            let outcome = try await monitor.useLimitReset(reset, on: status.account)
+            let message = outcome.message(for: status.account.label)
+            activityLog.record("Limit reset: \(message)")
+            limitResetResult = (message, !outcome.succeeded)
+            if outcome.succeeded {
+                post(
+                    id: "limit-reset-\(status.id.uuidString)-\(Date().timeIntervalSince1970)",
+                    title: "\(status.account.provider.displayName) limits reset",
+                    body: message)
+            }
+        } catch {
+            activityLog.record("Limit reset failed on \(name): \(error)")
+            limitResetResult = (
+                "Couldn't use the reset on \(status.account.label): \(Self.describeSwitchFailure(error)). Nothing was spent unless the provider says otherwise.",
+                true)
+        }
+        await refresh()
+    }
+
+    func dismissLimitResetResult() { limitResetResult = nil }
 
     /// Hidden until the next reading still finds credits being spent.
     func dismissCreditBurnWarning() { creditBurnWarning = nil }

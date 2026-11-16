@@ -126,6 +126,17 @@ The provider endpoints are internal and undocumented. Compatibility can break
 when providers change them; this is an availability risk, not permission to
 send credentials elsewhere.
 
+### Limit resets
+
+Anthropic only lists an account's limit resets to Claude Code itself. vibecom
+bar therefore reads Claude usage the way Claude Code does: the same endpoint
+with `cedar_ember=1&skip_spend=1`, the account's own Claude Code login token,
+and a `claude-cli/<installed version>` client name. Using a reset sends one
+`POST /api/organizations/<org>/reset_rate_limits` with the grant id, only
+after you confirm it. Codex resets use Codex's own endpoints
+(`/wham/rate-limit-reset-credits` and `/consume`). Nothing is spent
+automatically.
+
 ## Trade-offs
 
 - Keychain prompts once when one signed application first reads another

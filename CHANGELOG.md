@@ -6,6 +6,13 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **One-click limit resets.** Claude and Codex accounts that hold one-time
+  limit resets show the count beside their name. Click it, pick a reset, and
+  confirm to refill that account's limits now; the result is shown and logged.
+  Claude lists each grant with its use-by date (for example a full weekly
+  reset and a Fable reset); Codex spends the credit that expires first.
+  Claude's limit resets are only offered to Claude Code, so Claude usage is
+  now read the way Claude Code reads it.
 - **Pace Codex to each reset** (Settings → Codex Pacing). Codex weekly
   allowance left at a reset is lost, while an untouched account keeps its
   week. With pacing on, new Codex sessions use the account whose running week
