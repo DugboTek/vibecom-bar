@@ -301,6 +301,31 @@ struct RelayTests {
             #expect(launches[0].contains("do not replay me"))
             #expect(launches[1] == "-C /tmp/project resume thread-42 --no-alt-screen")
             #expect(!launches[1].contains("do not replay me"))
+
+            try await waitUntil {
+                guard let session = try? RelayFiles.read(
+                    RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+                else { return false }
+                return session.pendingAccountKey == nil && session.accountKey == "next"
+            }
+            // Codex may wait for input before emitting SessionStart for the
+            // replacement. Queue another swap without delivering any hook.
+            try RelayFiles.write(
+                RelayCommand(accountKey: "third", label: "third@example.com"),
+                to: RelayPaths.command(relayPID, in: runtime))
+            #expect(kill(relayPID, SIGUSR1) == 0)
+            try await waitUntil {
+                guard let session = try? RelayFiles.read(
+                    RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+                else { return false }
+                let launchCount = ((try? String(contentsOf: log, encoding: .utf8)) ?? "")
+                    .split(separator: "\n").count
+                return session.pendingAccountKey == nil && session.accountKey == "third" && launchCount == 3
+            }
+            let repeatedLaunches = try String(contentsOf: log, encoding: .utf8)
+                .split(separator: "\n").map(String.init)
+            #expect(repeatedLaunches.count == 3)
+            #expect(repeatedLaunches.last == "-C /tmp/project resume thread-42 --no-alt-screen")
         } catch {
             if let session = try? RelayFiles.read(
                 RelaySession.self, from: RelayPaths.session(relayPID, in: runtime)),

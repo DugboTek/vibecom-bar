@@ -85,6 +85,13 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
   `~/Library/Logs/VibecomBar/activity.log`: what every refresh saw and every
   switch it tried. It holds labels and percentages, never tokens.
 
+## [1.0.1] - 2026-12-22
+
+### Fixed
+
+- Codex conversations resumed through Live Handoff can switch accounts again
+  while idle, even if Codex waits for the next prompt to report session start.
+
 ## [1.0.0] - Unreleased
 
 - Monitor multiple Claude Code and Codex accounts from the macOS menu bar.
