@@ -77,7 +77,8 @@ private final class RelayRuntime: @unchecked Sendable {
     }
 
     func receivedLifecycleEvent() {
-        guard let event = try? RelayFiles.read(RelayEvent.self, from: RelayPaths.event(relayPID))
+        guard !shouldResume,
+            let event = try? RelayFiles.read(RelayEvent.self, from: RelayPaths.event(relayPID))
         else { return }
         if let id = event.sessionID { session.sessionID = id }
         session.isIdle = event.lifecycle != .active
@@ -87,7 +88,7 @@ private final class RelayRuntime: @unchecked Sendable {
     }
 
     private func beginHandoff() {
-        guard let child, child.isRunning, session.sessionID != nil else { return }
+        guard !shouldResume, let child, child.isRunning, session.sessionID != nil else { return }
         shouldResume = true
         session.isIdle = false
         try? RelayFiles.write(session, to: RelayPaths.session(relayPID))
@@ -110,6 +111,9 @@ private final class RelayRuntime: @unchecked Sendable {
         let arguments = RelayArguments.resume(
             provider: provider, sessionID: sessionID, original: originalArguments)
         do {
+            // Codex resumes here without a prompt. Its SessionStart hook can
+            // wait until the next prompt, so carry forward the idle boundary.
+            if provider == .codex { session.isIdle = true }
             try launch(arguments: arguments)
             pending = nil
             session.pendingAccountKey = nil
