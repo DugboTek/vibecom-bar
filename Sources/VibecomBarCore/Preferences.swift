@@ -16,6 +16,9 @@ public struct Preferences: Codable, Equatable, Sendable {
     /// Work on the Codex window that resets soonest and use Fast mode when
     /// the pace would leave allowance unused at the reset.
     public var codexPacingEnabled: Bool = false
+    /// Ends a relayed Codex CLI session at its next turn boundary when its
+    /// saved account reaches its usage limit.
+    public var blockCodexCredits: Bool = false
     /// Accounts allowed to use a full limit reset by themselves once every
     /// account of their provider is spent. See AutoResetPlanner.
     public var autoResetAccountIDs: [UUID] = []
@@ -34,6 +37,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         autoSwapEnabled = try values.decodeIfPresent(Bool.self, forKey: .autoSwapEnabled) ?? false
         liveRelayEnabled = try values.decodeIfPresent(Bool.self, forKey: .liveRelayEnabled) ?? false
         codexPacingEnabled = try values.decodeIfPresent(Bool.self, forKey: .codexPacingEnabled) ?? false
+        blockCodexCredits = try values.decodeIfPresent(Bool.self, forKey: .blockCodexCredits) ?? false
         autoResetAccountIDs = try values.decodeIfPresent([UUID].self, forKey: .autoResetAccountIDs) ?? []
         refreshInterval = storedRefreshInterval
     }
@@ -51,7 +55,7 @@ public struct Preferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case storedRefreshInterval = "refreshInterval"
         case menuBarStyle, alertThresholds, notifyOnReset, showInactiveAccounts, launchAtLogin,
-            blurAccountNames, autoSwapEnabled, liveRelayEnabled, codexPacingEnabled,
+            blurAccountNames, autoSwapEnabled, liveRelayEnabled, codexPacingEnabled, blockCodexCredits,
             autoResetAccountIDs
     }
 }

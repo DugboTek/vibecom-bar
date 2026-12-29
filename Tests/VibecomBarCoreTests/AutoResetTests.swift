@@ -51,7 +51,10 @@ struct AutoResetTests {
         let sdugbo = status("sdugbo", used: 1, resetsIn: 1.7, resets: [full("x", expiresIn: 30)])
         let accounts = [sdugbo, sola, status("sd", used: 1, resetsIn: 1.9, active: true)]
 
-        let decisions = AutoResetPlanner.decisions(in: accounts, enabled: [sola.id, sdugbo.id], now: now)
+        #expect(AutoResetPlanner.decisions(in: accounts, enabled: [sola.id, sdugbo.id], now: now,
+                                           claudeModel: "opus").isEmpty)
+        let decisions = AutoResetPlanner.decisions(in: accounts, enabled: [sola.id, sdugbo.id], now: now,
+                                                   claudeModel: "fable")
         #expect(decisions.count == 1)
         #expect(decisions.first?.account.label == "sola")
         // A full reset, never the Fable one, and the one that expires first.

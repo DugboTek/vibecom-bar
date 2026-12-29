@@ -5,9 +5,11 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
     public var id: Int32 { relayPID }
     public let relayPID: Int32
     public var childPID: Int32?
+    public var childRunID: UUID?
     public let provider: Provider
     public var accountKey: String?
     public var sessionID: String?
+    public var model: String?
     public var isIdle: Bool
     public var pendingAccountKey: String?
     public var pendingLabel: String?
@@ -40,10 +42,12 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
 public struct RelayCommand: Codable, Equatable, Sendable {
     public let accountKey: String?
     public let label: String
+    public let stopForCredits: Bool?
 
-    public init(accountKey: String?, label: String) {
+    public init(accountKey: String?, label: String, stopForCredits: Bool = false) {
         self.accountKey = accountKey
         self.label = label
+        self.stopForCredits = stopForCredits
     }
 }
 
@@ -51,15 +55,21 @@ public enum RelayLifecycleEvent: String, Codable, Sendable {
     case started
     case active
     case idle
+    case modelChanged
 }
 
 public struct RelayEvent: Codable, Equatable, Sendable {
     public let lifecycle: RelayLifecycleEvent
     public let sessionID: String?
+    public let childRunID: UUID?
 
-    public init(lifecycle: RelayLifecycleEvent, sessionID: String?) {
+    public let model: String?
+
+    public init(lifecycle: RelayLifecycleEvent, sessionID: String?, childRunID: UUID? = nil, model: String? = nil) {
+        self.model = model
         self.lifecycle = lifecycle
         self.sessionID = sessionID
+        self.childRunID = childRunID
     }
 }
 
@@ -181,6 +191,46 @@ public enum RelayFiles {
 }
 
 public enum RelayArguments {
+    public static func claudeModel(_ arguments: [String]) -> String? {
+        let options = arguments.prefix { $0 != "--" }
+        for index in options.indices.reversed() {
+            let argument = options[index]
+            if argument.hasPrefix("--model=") { return String(argument.dropFirst("--model=".count)) }
+            if argument == "--model", options.indices.contains(index + 1) {
+                let value = options[index + 1]
+                if !value.hasPrefix("-") { return value }
+            }
+        }
+        return nil
+    }
+    public static func isLocalCodexTUI(_ arguments: [String]) -> Bool {
+        let utilityCommands: Set<String> = [
+            "agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
+            "app-server", "remote-control", "app", "completion", "update", "doctor",
+            "sandbox", "debug", "queue", "archive", "delete", "migrate-rollouts",
+            "migrate-nfs-db", "unarchive", "exec-server", "features", "help",
+        ]
+        let valued: Set<String> = [
+            "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+            "-C", "--cd", "--add-dir", "-a", "--ask-for-approval", "-i", "--image",
+            "--enable", "--disable", "--local-provider",
+        ]
+        var index = 0
+        var isCommandPosition = true
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument == "--" { break }
+            if ["--remote", "--help", "-h", "--version", "-V"].contains(argument)
+                || argument.hasPrefix("--remote=") { return false }
+            if isCommandPosition && !argument.hasPrefix("-") {
+                if utilityCommands.contains(argument) { return false }
+                isCommandPosition = false
+            }
+            index += valued.contains(argument) ? 2 : 1
+        }
+        return true
+    }
+
     /// The conversation a launch names up front. Xirp starts every Claude
     /// session with `--session-id`, so the relay knows what to resume before
     /// any hook has reported in.
@@ -329,11 +379,11 @@ public struct RelayController: @unchecked Sendable {
     /// their current turn. Their account is unknown, so this is the only way
     /// account switching can reach them.
     @discardableResult
-    public func queueTokenHandoff(to: StoredAccount) -> Int {
+    public func queueTokenHandoff(to: StoredAccount, matching: (RelaySession) -> Bool = { _ in true }) -> Int {
         guard to.provider == .claude else { return 0 }
         let targetKey = Self.accountKey(for: to)
         var count = 0
-        for (url, session) in liveSessions() where session.usesTokenOverride == true {
+        for (url, session) in liveSessions() where session.usesTokenOverride == true && matching(session) {
             guard hasTokenOverride(session), !isOneShotSession(session) else { continue }
             if targetKey != nil, session.pendingAccountKey == targetKey { continue }
             if send(to: to, key: targetKey, session: session, url: url) { count += 1 }
@@ -386,12 +436,12 @@ public struct RelayController: @unchecked Sendable {
     }
 
     @discardableResult
-    public func queueHandoff(from: StoredAccount?, to: StoredAccount) -> Int {
+    public func queueHandoff(from: StoredAccount?, to: StoredAccount, matching: (RelaySession) -> Bool = { _ in true }) -> Int {
         let sourceKey = Self.accountKey(for: from)
         let targetKey = Self.accountKey(for: to)
         var count = 0
         for (url, session) in liveSessions() {
-            guard session.provider == to.provider,
+            guard session.provider == to.provider, matching(session),
                 sourceKey == nil || session.accountKey == sourceKey
             else { continue }
             // Scripted runs finish and exit on their own; see isOneShot.
@@ -408,6 +458,71 @@ public struct RelayController: @unchecked Sendable {
         return count
     }
 
+    /// Stops relayed interactive Codex sessions at their next completed turn.
+    /// Sessions with a handoff already queued are left alone so they can move
+    /// to the account with remaining allowance.
+    @discardableResult
+    public func queueCreditBlock(for account: StoredAccount) -> Int {
+        guard account.provider == .codex, let key = Self.accountKey(for: account) else { return 0 }
+        var count = 0
+        for (url, session) in liveSessions() {
+            guard session.provider == .codex, session.accountKey == key,
+                session.pendingAccountKey == nil
+            else { continue }
+            if isOneShotSession(session) { continue }
+            if let existing = try? RelayFiles.read(RelayCommand.self, from: RelayPaths.command(
+                session.relayPID, in: runtimeDirectory)), existing.stopForCredits == true {
+                continue
+            }
+            let command = RelayCommand(
+                accountKey: nil, label: "credit protection", stopForCredits: true)
+            guard (try? RelayFiles.write(
+                command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil
+            else { continue }
+            var updated = session
+            updated.pendingLabel = "credit protection"
+            updated.updatedAt = Date()
+            try? RelayFiles.write(updated, to: url)
+            if signal(session.relayPID, SIGUSR1) == 0 { count += 1 }
+        }
+        return count
+    }
+
+    /// Shared daemon hooks can carry a PID that belongs to an earlier relay.
+    /// Route by exact thread only when a single legacy relay owns it.
+    public func codexHookRecipient(
+        inheritedPID: Int32?, childRunID: UUID?, sessionID: String?
+    ) -> RelaySession? {
+        if let inheritedPID, inheritedPID > 1, isRelayProcess(inheritedPID),
+            let session = try? RelayFiles.read(
+                RelaySession.self, from: RelayPaths.session(inheritedPID, in: runtimeDirectory)),
+            session.relayPID == inheritedPID, session.provider == .codex
+        {
+            if let childRunID, session.childRunID == childRunID { return session }
+            if childRunID == nil, session.childRunID == nil,
+                session.sessionID == nil || sessionID == nil
+            { return session }
+        }
+        guard let sessionID, !sessionID.isEmpty else { return nil }
+        let matches = liveSessions().map(\.1).filter {
+            $0.provider == .codex && $0.sessionID == sessionID && $0.childPID != nil
+        }
+        guard matches.count == 1, let session = matches.first, session.childRunID == nil
+        else { return nil }
+        return session
+    }
+
+    public func latestClaudeModel(for account: StoredAccount) -> String? {
+        guard let key = Self.accountKey(for: account) else { return nil }
+        var latest: RelaySession?
+        for (_, session) in liveSessions() where session.provider == .claude && session.accountKey == key {
+            if session.model != nil && session.updatedAt > (latest?.updatedAt ?? .distantPast) {
+                latest = session
+            }
+        }
+        return latest?.model
+    }
+
     private static func sessionPID(from url: URL) -> Int32? {
         guard url.pathExtension == "json" else { return nil }
         return Int32(url.deletingPathExtension().lastPathComponent)
@@ -418,8 +533,10 @@ public struct RelayController: @unchecked Sendable {
     func isOneShotSession(_ session: RelaySession) -> Bool {
         for pid in [session.childPID, session.relayPID].compactMap({ $0 }) {
             guard let arguments = processArguments(pid), !arguments.isEmpty else { continue }
-            return RelayArguments.isOneShot(
-                provider: session.provider, arguments: Array(arguments.dropFirst()))
+            let cliArguments = Array(arguments.dropFirst())
+            return session.provider == .codex
+                ? !RelayArguments.isLocalCodexTUI(cliArguments)
+                : RelayArguments.isOneShot(provider: session.provider, arguments: cliArguments)
         }
         return false
     }

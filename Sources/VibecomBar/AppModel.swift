@@ -10,6 +10,7 @@ final class AppModel {
     enum Page: Equatable {
         case accounts
         case addAccount
+        case insights
         case settings
     }
 
@@ -64,6 +65,7 @@ final class AppModel {
     private(set) var codexFastModeOn = false
     /// Codex sessions spending purchased credits on a used-up account.
     private(set) var creditBurnWarning: String?
+    private(set) var creditBlockNotice: String?
     var page: Page = .accounts
 
     var preferences: Preferences {
@@ -103,7 +105,7 @@ final class AppModel {
 
     private var timerTask: Task<Void, Never>?
     private var tokenTask: Task<Void, Never>?
-    private let ledger = TokenLedger()
+    let ledger = TokenLedger()
     /// Transcripts are re-checked this often while the count is on screen.
     static let tokenInterval: TimeInterval = 5
     /// And this often while nothing shows it, which is most of the time.
@@ -204,13 +206,16 @@ final class AppModel {
         relayIsInstalled = Provider.allCases.contains(where: relayInstaller.isInstalled)
     }
 
-    private func queueRelayHandoff(from source: StoredAccount?, to target: StoredAccount) -> Int {
+    private func queueRelayHandoff(
+        from source: StoredAccount?, to target: StoredAccount,
+        matching: (RelaySession) -> Bool = { _ in true }
+    ) -> Int {
         guard preferences.liveRelayEnabled, relayInstaller.isInstalled(target.provider) else {
             activityLog.record(
                 "Live Handoff is off for \(target.provider.displayName); running sessions keep their account.")
             return 0
         }
-        let count = relayController.queueHandoff(from: source, to: target)
+        let count = relayController.queueHandoff(from: source, to: target, matching: matching)
         activityLog.record(
             "Live Handoff: asked \(count) running \(target.provider.displayName) session\(count == 1 ? "" : "s") to move.")
         if target.provider == .claude, !claudeTokenOverrideSources.isEmpty {
@@ -383,6 +388,7 @@ final class AppModel {
         let final = await paceCodex(swapped)
         statuses = final
         handOffSessionsOnSpentAccounts(final)
+        blockCodexCreditsIfNeeded(final)
         await checkCreditBurn(final)
         if let refreshedStanding = await refreshedStanding {
             vibecomStanding = refreshedStanding
@@ -395,13 +401,16 @@ final class AppModel {
     }
 
     private func autoSwapIfNeeded(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let activeClaude = current.first { $0.account.provider == .claude && $0.isActive }
+        let claudeModel = activeClaude.flatMap { relayController.latestClaudeModel(for: $0.account) }
+            ?? configuredClaudeModel()
         let owners = await monitor.lastLiveOwners
         for status in current { activityLog.record(AutoSwapPlanner.logLine(for: status)) }
         for (provider, owner) in owners.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             activityLog.record("\(provider.displayName) live login: \(describe(owner, in: current))")
         }
         autoSwapExplanations = Provider.allCases.compactMap {
-            AutoSwapPlanner.explanation(for: $0, in: current)
+            AutoSwapPlanner.explanation(for: $0, in: current, claudeModel: claudeModel)
         }
         guard preferences.autoSwapEnabled else {
             activityLog.record("Auto swap is off.")
@@ -409,10 +418,10 @@ final class AppModel {
         }
         for explanation in autoSwapExplanations { activityLog.record(explanation) }
 
-        autoSwapAttempts.reconcile(with: current)
+        autoSwapAttempts.reconcile(with: current, claudeModel: claudeModel)
 
         var switched = false
-        for decision in AutoSwapPlanner.decisions(in: current) {
+        for decision in AutoSwapPlanner.decisions(in: current, claudeModel: claudeModel) {
             guard autoSwapAttempts.shouldAttempt(decision, now: Date()) else {
                 activityLog.record(
                     "\(decision.provider.displayName): waiting to retry the failed switch to \(decision.to.label).")
@@ -427,7 +436,16 @@ final class AppModel {
                 switchFailure = nil
                 autoSwapActivityIsFailure = false
                 activityLog.record("Auto swap succeeded.")
-                let relays = queueRelayHandoff(from: decision.from, to: decision.to)
+                let relays = queueRelayHandoff(from: decision.from, to: decision.to) { session in
+                    guard decision.provider == .claude,
+                        let source = activeClaude,
+                        let target = current.first(where: { $0.account.id == decision.to.id })
+                    else { return true }
+                    let model = session.model ?? claudeModel
+                    return AutoSwapPlanner.isNearLimit(source, claudeModel: model)
+                        && !AutoSwapPlanner.relevantWindows(target, claudeModel: model).isEmpty
+                        && !AutoSwapPlanner.isNearLimit(target, claudeModel: model)
+                }
                 if relays > 0 {
                     autoSwapActivity = "Moving \(relays) live \(decision.provider.displayName) session\(relays == 1 ? "" : "s") after the current turn."
                 } else {
@@ -527,6 +545,23 @@ final class AppModel {
 
     // MARK: - Credit guard
 
+    private func blockCodexCreditsIfNeeded(_ current: [AccountStatus]) {
+        guard preferences.blockCodexCredits, relayInstaller.isInstalled(.codex) else {
+            creditBlockNotice = nil
+            return
+        }
+        var blocked = 0
+        for status in current where status.account.provider == .codex {
+            guard status.snapshot?.windows.contains(where: \.isExhausted) == true else { continue }
+            blocked += relayController.queueCreditBlock(for: status.account)
+        }
+        if blocked > 0 {
+            creditBlockNotice =
+                "Credit protection queued a stop for \(blocked) Codex session\(blocked == 1 ? "" : "s"). Each finishes its current turn before closing."
+            activityLog.record(creditBlockNotice!)
+        }
+    }
+
     /// A used-up account that is no longer the active one never triggers an
     /// auto swap, so sessions still running on it were never asked to move
     /// and went on spending credits. Ask them to move to the active account.
@@ -539,7 +574,10 @@ final class AppModel {
             if provider == .claude {
                 // Their account is unknown, so no switch ever reaches them;
                 // auto swap means the active account is the one to use.
-                let count = relayController.queueTokenHandoff(to: active.account)
+                let fallback = configuredClaudeModel()
+                let count = relayController.queueTokenHandoff(to: active.account) {
+                    !AutoSwapPlanner.isNearLimit(active, claudeModel: $0.model ?? fallback)
+                }
                 if count > 0 {
                     activityLog.record(
                         "Live Handoff: \(count) Claude session\(count == 1 ? " runs" : "s run") on CLAUDE_CODE_OAUTH_TOKEN; moving to \(active.account.label) after the current turn.")
@@ -548,7 +586,10 @@ final class AppModel {
                 }
             }
             for spent in accounts where !spent.isActive && AutoSwapPlanner.isNearLimit(spent) {
-                let count = relayController.queueHandoff(from: spent.account, to: active.account)
+                let fallback = provider == .claude ? configuredClaudeModel() : nil
+                let count = relayController.queueHandoff(from: spent.account, to: active.account) {
+                    !AutoSwapPlanner.isNearLimit(active, claudeModel: $0.model ?? fallback)
+                }
                 guard count > 0 else { continue }
                 activityLog.record(
                     "Live Handoff: \(count) \(provider.displayName) session\(count == 1 ? " is" : "s are") still on spent \(spent.account.label); moving to \(active.account.label) after the current turn.")
@@ -595,6 +636,17 @@ final class AppModel {
 
     private static func creditsText(_ credits: Double) -> String {
         credits.formatted(.number.precision(.fractionLength(0)))
+    }
+
+    private func configuredClaudeModel() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let model = env["ANTHROPIC_MODEL"], !model.isEmpty { return model }
+        let home = env["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        guard let data = try? Data(contentsOf: home.appendingPathComponent("settings.json")),
+            let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return settings["model"] as? String
     }
 
     private func fetchVibecomStanding() async -> VibecomStanding? {
@@ -707,7 +759,9 @@ final class AppModel {
             activityLog.record(line)
         }
         var used = false
-        for decision in AutoResetPlanner.decisions(in: current, enabled: enabled) {
+        let active = current.first { $0.isActive && $0.account.provider == .claude }
+        let model = active.flatMap { relayController.latestClaudeModel(for: $0.account) } ?? configuredClaudeModel()
+        for decision in AutoResetPlanner.decisions(in: current, enabled: enabled, claudeModel: model) {
             let account = decision.account
             // One try per account per half hour: a refused reset is kept, and
             // asking every minute would only repeat the refusal.

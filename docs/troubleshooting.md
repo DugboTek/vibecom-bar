@@ -80,6 +80,10 @@ session did not move:
   counts them; exit each one, run `unset CLAUDE_CODE_OAUTH_TOKEN` in that
   window, then `claude --continue`.
 - A session moves only between turns, after it next goes idle.
+- **Codex is using a shared daemon** — newly launched local Codex sessions use
+  the relay's own Codex process on versions that support `--no-daemon`. If an
+  older session stays queued, exit Codex and resume the conversation once to
+  pick up this change.
 - **It is a scripted run** (`codex exec`, `claude -p`). These are never moved:
   they exit after their turn, and the next run uses the new login.
 
@@ -178,3 +182,13 @@ VIBECOM_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 ```
 
 Official releases use a stable Developer ID signature.
+
+## Understanding local token usage
+
+Open **Analyze token usage** below the hourly chart. Select Today or Last 7 days (rolling 168 hours). Select a row to see the folders, models and effort settings behind it. **Exclude cache reads** reranks rows by other input, cache writes and output. Counts represent local transcript activity. They cannot predict the provider's subscription limits or bill.
+
+Projects combine working directories under the nearest Git root in your home directory, including linked worktrees with standard absolute Git paths. Deleted worktrees and sessions launched outside a repository may appear under their original working folder. Unknown means the transcript lacked the relevant metadata. The app makes suggestions locally and never changes your model or effort.
+
+## Model-specific limits
+
+Auto swap checks shared Claude limits and the requested model's limits. A full Fable window leaves Opus available. The bar uses the latest model reported by a live Claude relay on the active account, falling back to the configured model and then to shared limits. Each relay's reported model is also checked before automatic handoff. Resume existing CLI sessions once to pick up a new relay.

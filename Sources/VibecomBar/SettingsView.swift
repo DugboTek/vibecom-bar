@@ -121,6 +121,32 @@ struct SettingsView: View {
                 }
             }
 
+            group("Credit Protection") {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Block Codex credit use")
+                            .font(.system(size: 12))
+                        Text("Stops relayed interactive Codex sessions after their current turn when an account limit is spent.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Block Codex credit use", isOn: $model.preferences.blockCodexCredits)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Text("Applies to Codex CLI sessions launched through Vibecom’s relay. It does not control Codex app sessions or scripted codex exec runs.")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 7)
+            }
+
             group("Live Sessions") {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {

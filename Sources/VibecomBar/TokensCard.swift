@@ -8,6 +8,7 @@ struct TokensCard: View {
     let ticker: TokenTicker
     let isCounting: Bool
     let standing: VibecomStanding?
+    let showInsights: () -> Void
 
     var body: some View {
         Card {
@@ -19,6 +20,13 @@ struct TokensCard: View {
                         currentHour: Calendar.current.component(.hour, from: Date()),
                         height: 18)
                     activityBreakdown(summary)
+                    Button(action: showInsights) {
+                        HStack {
+                            Label("Analyze token usage", systemImage: "chart.bar.xaxis")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.borderless).font(.system(size: 11, weight: .medium))
                 } else {
                     counting
                 }
@@ -58,7 +66,7 @@ struct TokensCard: View {
                     Circle()
                         .fill(tool == .claudeCode ? Color(brand.accent) : Color(brand.signal))
                         .frame(width: 5, height: 5)
-                    Text(tool == .claudeCode ? "Claude" : "Codex")
+                    Text(tool == .claudeCode ? "Claude" : tool == .codex ? "Codex" : "Gemini")
                         .foregroundStyle(.secondary)
                     Text(UsageFormatter.tokens(tokens))
                         .monospacedDigit()
@@ -112,6 +120,13 @@ struct TokensCard: View {
                     standingMetric("7 DAYS", position: standing.weekly.position)
                     standingMetric("ALL TIME", position: standing.allTime.position)
                 }
+                HStack(spacing: 8) {
+                    Text("\(UsageFormatter.tokens(standing.weekly.tokens)) tokens · 7 days")
+                    Text("·")
+                    Text("\(UsageFormatter.tokens(standing.allTime.tokens)) all time")
+                }
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
 
                 if let nextName = standing.rank.nextName, standing.rank.tokensToNext > 0 {
                     HStack(spacing: 7) {
@@ -164,7 +179,7 @@ struct TokensCard: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(isCounting ? "Counting this week's tokens…" : "No transcripts found yet")
                     .font(.system(size: 11, weight: .medium))
-                Text("Read locally from Claude Code and Codex.")
+                    Text("Read locally from Claude Code, Codex and Gemini in Pi.")
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }

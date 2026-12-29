@@ -20,30 +20,30 @@ public enum AutoResetPlanner {
     /// A weekly reset closer than this is worth waiting for instead.
     public static let minimumWait: TimeInterval = 3600
 
-    public static func isSpent(_ status: AccountStatus) -> Bool {
-        status.snapshot?.windows.contains {
+    public static func isSpent(_ status: AccountStatus, claudeModel: String? = nil) -> Bool {
+        AutoSwapPlanner.relevantWindows(status, claudeModel: claudeModel).contains {
             $0.isExhausted || $0.usedFraction >= spentThreshold
-        } ?? false
+        }
     }
 
     /// At most one decision per provider.
     public static func decisions(
-        in statuses: [AccountStatus], enabled: Set<UUID>, now: Date = Date()
+        in statuses: [AccountStatus], enabled: Set<UUID>, now: Date = Date(), claudeModel: String? = nil
     ) -> [AutoResetDecision] {
         guard !enabled.isEmpty else { return [] }
         return Provider.allCases.compactMap { provider in
-            decision(for: provider, in: statuses, enabled: enabled, now: now)
+            decision(for: provider, in: statuses, enabled: enabled, now: now, claudeModel: claudeModel)
         }
     }
 
     static func decision(
-        for provider: Provider, in statuses: [AccountStatus], enabled: Set<UUID>, now: Date
+        for provider: Provider, in statuses: [AccountStatus], enabled: Set<UUID>, now: Date, claudeModel: String? = nil
     ) -> AutoResetDecision? {
         // Accounts that need signing in again can't be used either way.
         let usable = statuses.filter {
             $0.account.provider == provider && AutoSwapPlanner.isUsableDestination($0)
         }
-        guard !usable.isEmpty, usable.allSatisfy(isSpent) else { return nil }
+        guard !usable.isEmpty, usable.allSatisfy({ isSpent($0, claudeModel: claudeModel) }) else { return nil }
         let candidates = usable.compactMap { status -> AutoResetDecision? in
             guard enabled.contains(status.id), let reset = fullReset(of: status) else { return nil }
             let weekly = weeklyReset(of: status, after: now)
@@ -63,7 +63,7 @@ public enum AutoResetPlanner {
     }
 
     static func weeklyReset(of status: AccountStatus, after now: Date) -> Date? {
-        let windows = status.snapshot?.windows ?? []
+        let windows = AutoSwapPlanner.relevantWindows(status, claudeModel: nil)
         let weekly = windows.filter { $0.kind == .weekly || $0.kind == .weeklyModel }
         return (weekly.isEmpty ? windows : weekly)
             .compactMap(\.resetsAt).filter { $0 > now }.max()

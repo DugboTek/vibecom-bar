@@ -32,6 +32,65 @@ struct RelayTests {
 
     private enum RelayTestError: Error { case timedOut }
 
+    @Test("Codex transcript fallback waits for a fresh completed turn")
+    func codexTranscriptCompletion() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("thread.jsonl")
+        let started = #"{"timestamp":"2026-12-23T02:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}"#
+        let completed = #"{"timestamp":"2026-12-23T02:00:05.000Z","type":"event_msg","payload":{"type":"task_complete"}}"#
+        let later = #"{"timestamp":"2026-12-23T02:00:06.000Z","type":"event_msg","payload":{"type":"task_started"}}"#
+        let boundary = try #require(ISO8601DateFormatter().date(from: "2026-12-23T01:59:59Z"))
+        try Data("\(started)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+        try Data("\(started)\n\(completed)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) != nil)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary.addingTimeInterval(10)) == nil)
+        try Data("\(started)\n\(completed)\n\(later)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+        try Data("\(started)\n\(completed)\n{".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+    }
+
+    @Test("Only local interactive Codex launches are isolated from the daemon")
+    func localCodexLaunches() {
+        #expect(RelayArguments.isLocalCodexTUI(["-C", "/tmp/work", "resume", "thread"]))
+        #expect(RelayArguments.isLocalCodexTUI(["--model", "exec", "prompt text"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["-C", "/tmp/work", "exec", "prompt"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["resume", "thread", "--remote=unix://"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["--version"]))
+    }
+
+    @Test("A stale daemon PID routes only to a unique legacy relay for that thread")
+    func staleDaemonHookRouting() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = RelayController(
+            runtimeDirectory: root, signal: { _, _ in 0 }, isRelayProcess: { $0 != 91 })
+        var session = RelaySession(relayPID: 92, childPID: 102, provider: .codex, sessionID: "thread")
+        let file = RelayPaths.session(92, in: root)
+        try RelayFiles.write(session, to: file)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread")?.relayPID == 92)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "other") == nil)
+        let duplicate = RelayPaths.session(93, in: root)
+        try RelayFiles.write(
+            RelaySession(relayPID: 93, childPID: 103, provider: .codex, sessionID: "thread"),
+            to: duplicate)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread") == nil)
+        try FileManager.default.removeItem(at: duplicate)
+        session.childRunID = UUID()
+        try RelayFiles.write(session, to: file)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread") == nil)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 92, childRunID: UUID(), sessionID: "thread") == nil)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 92, childRunID: session.childRunID, sessionID: "new-thread")?.relayPID == 92)
+    }
+
     @Test("Codex resume keeps launch flags and never replays the prompt")
     func codexResumeArguments() {
         let result = RelayArguments.resume(
@@ -241,6 +300,10 @@ struct RelayTests {
         try FileManager.default.createSymbolicLink(at: shim, withDestinationURL: relay)
         let script = """
         #!/bin/sh
+        if [ "$1" = "--help" ]; then
+            printf '  --no-daemon\\n'
+            exit 0
+        fi
         printf '%s\\n' "$*" >> "$VIBECOM_TEST_LOG"
         trap 'exit 0' TERM
         while :; do sleep 0.05; done
@@ -282,6 +345,9 @@ struct RelayTests {
             boundary.arguments = ["boundary", "codex", "idle"]
             var boundaryEnvironment = environment
             boundaryEnvironment["VIBECOM_RELAY_PID"] = String(relayPID)
+            let child = try RelayFiles.read(
+                RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+            boundaryEnvironment["VIBECOM_RELAY_CHILD_RUN_ID"] = try #require(child.childRunID).uuidString
             boundary.environment = boundaryEnvironment
             let input = Pipe()
             boundary.standardInput = input
@@ -299,7 +365,8 @@ struct RelayTests {
             let launches = try String(contentsOf: log, encoding: .utf8)
                 .split(separator: "\n").map(String.init)
             #expect(launches[0].contains("do not replay me"))
-            #expect(launches[1] == "-C /tmp/project resume thread-42 --no-alt-screen")
+            #expect(launches[0].hasPrefix("--no-daemon "))
+            #expect(launches[1] == "--no-daemon -C /tmp/project resume thread-42 --no-alt-screen")
             #expect(!launches[1].contains("do not replay me"))
 
             try await waitUntil {
@@ -325,7 +392,7 @@ struct RelayTests {
             let repeatedLaunches = try String(contentsOf: log, encoding: .utf8)
                 .split(separator: "\n").map(String.init)
             #expect(repeatedLaunches.count == 3)
-            #expect(repeatedLaunches.last == "-C /tmp/project resume thread-42 --no-alt-screen")
+            #expect(repeatedLaunches.last == "--no-daemon -C /tmp/project resume thread-42 --no-alt-screen")
         } catch {
             if let session = try? RelayFiles.read(
                 RelaySession.self, from: RelayPaths.session(relayPID, in: runtime)),

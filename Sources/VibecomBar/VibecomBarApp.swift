@@ -69,6 +69,7 @@ struct RootView: View {
                     case .accounts: AccountsView(model: model)
                     case .addAccount: AddAccountView(model: model)
                     case .settings: SettingsView(model: model)
+                    case .insights: InsightsView(model: model)
                     }
                 }
                 .id(model.page)
@@ -110,7 +111,7 @@ struct RootView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                        Text(model.page == .addAccount ? "Add Account" : "Settings")
+                        Text(model.page == .addAccount ? "Add Account" : model.page == .insights ? "Token usage" : "Settings")
                             .font(.system(size: 13, weight: .semibold))
                     }
                 }

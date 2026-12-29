@@ -8,7 +8,7 @@ struct AccountsView: View {
         VStack(alignment: .leading, spacing: 10) {
             TokensCard(
                 summary: model.tokens, ticker: model.ticker, isCounting: model.isCountingTokens,
-                standing: model.vibecomStanding)
+                standing: model.vibecomStanding) { model.page = .insights }
 
             if let failure = model.switchFailure {
                 SwitchFailureBanner(message: failure) { model.dismissSwitchFailure() }
@@ -16,6 +16,9 @@ struct AccountsView: View {
 
             if let warning = model.creditBurnWarning {
                 SwitchFailureBanner(message: warning) { model.dismissCreditBurnWarning() }
+            }
+            if let notice = model.creditBlockNotice {
+                SwitchFailureBanner(message: notice) {}
             }
 
             if let result = model.limitResetResult {
