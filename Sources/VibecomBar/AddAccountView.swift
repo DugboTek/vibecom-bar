@@ -131,7 +131,7 @@ struct GeminiAccountSetup: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isConnected ? .primary : .secondary)
                 Text(isConnected
-                     ? "Vibecom reads Gemini token activity from your existing Pi sessions and keeps using Pi’s saved login."
+                     ? "Vibecom reads local Gemini token activity. Pi’s usage extension can also share its quota reading here without sharing the Google login."
                      : "Sign in to Google AI Ultra in Pi first. Vibecom will pick up the existing Pi login and local session usage.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -141,7 +141,7 @@ struct GeminiAccountSetup: View {
                     metric("LAST 7 DAYS", tokens: summary?.week.tokens ?? 0)
                 }
                 Divider()
-                Text("Google doesn’t expose quota percentage or reset time to Vibecom for this Pi login. Those values will show when Google provides an official usage feed.")
+                Text("The Google login stays in Pi. Refresh /usage in Pi to share its latest quota reading with Vibecom.")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)

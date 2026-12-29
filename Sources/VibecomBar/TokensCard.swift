@@ -211,6 +211,7 @@ struct TokensCard: View {
 struct GeminiUsageCard: View {
     let summary: TokenSummary?
     @State private var connected = Self.hasPiGeminiLogin()
+    @State private var quota = GeminiQuotaSnapshot.read()
 
     var body: some View {
         Card {
@@ -234,14 +235,49 @@ struct GeminiUsageCard: View {
                     }
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                    Text("Quota percentage and reset time aren’t available from Google’s Pi login feed.")
+                    if let quota {
+                        HStack {
+                            Text("Monthly allowance left")
+                            Spacer()
+                            Text("\(quota.remainingPercent.formatted(.number.precision(.fractionLength(0...1))))%")
+                                .fontWeight(.semibold)
+                                .monospacedDigit()
+                        }
+                        .font(.system(size: 10))
+                        UsageBar(fraction: quota.remainingPercent / 100)
+                        HStack {
+                            Text(quota.resetsAt.map { "Resets \($0.formatted(date: .abbreviated, time: .shortened))" }
+                                 ?? "Reset time not provided")
+                            Spacer()
+                            Text("Updated \(quota.updatedAt, style: .relative) ago")
+                        }
                         .font(.system(size: 9))
                         .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        ForEach(quota.modelShares) { share in
+                            HStack {
+                                Text(share.label.replacingOccurrences(of: "Usage share ", with: ""))
+                                Spacer()
+                                Text(share.value).monospacedDigit()
+                            }
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Open Pi and refresh /usage to share its quota reading with Vibecom. Pi’s Google login stays in Pi.")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }.padding(10)
         }
-        .onAppear { connected = Self.hasPiGeminiLogin() }
+        .task {
+            connected = Self.hasPiGeminiLogin()
+            while !Task.isCancelled {
+                quota = GeminiQuotaSnapshot.read()
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
     }
 
     private static func hasPiGeminiLogin() -> Bool {

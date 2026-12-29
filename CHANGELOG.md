@@ -2,6 +2,16 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-29
+
+### Added
+
+- **Gemini allowance in Vibecom.** Pi’s installed pi-usage extension writes
+  its read-only Google AI Ultra quota snapshot to a private local file.
+  Vibecom reads the remaining monthly allowance, reset time, and model usage
+  shares from that file. Google credentials stay in Pi and are never read by
+  Vibecom. Open or refresh /usage in Pi to publish a fresh snapshot.
+
 ## [1.0.3] - 2026-12-29
 
 ### Added
