@@ -24,6 +24,37 @@ Codex ~/.codex/auth.json   ← explicit switch or safe token renewal
 | Account metadata | `~/Library/Application Support/VibecomBar/accounts.json` | Labels, provider, non-secret identity |
 | Preferences | `~/Library/Application Support/VibecomBar/preferences.json` | Refresh interval, display, alerts |
 | Guided profiles | `~/Library/Application Support/VibecomBar/profiles/<uuid>` | Provider configuration, not app-exported tokens |
+| Codex pacing | `~/Library/Application Support/VibecomBar/codex-pacing.json` | Recent usage percentages per account, and the original Codex speed settings |
+
+### Codex config edits
+
+With **Pace Codex to each reset** on, vibecom bar writes two keys in
+`~/.codex/config.toml`: top-level `service_tier` and `fast_mode` under
+`[features]`. It edits those lines in place and leaves every other byte of the
+file alone. It records the values they had before, restores them when Fast
+mode turns off, when pacing is switched off, and when the app quits, and it
+stops managing them as soon as it finds `service_tier` set to anything it did
+not write. Running Codex sessions are unaffected; only new sessions read the
+setting.
+
+### Credit guard
+
+To spot sessions spending credits, vibecom bar reads the last 512 KB of Codex
+session transcripts (`~/.codex/sessions`) changed in the last 15 minutes and
+parses only the `rate_limits` readings: used percentage, reset time, and
+credit balance. Conversation content is not parsed, stored, or sent anywhere.
+
+### `CLAUDE_CODE_OAUTH_TOKEN` sessions
+
+Claude Code prefers `CLAUDE_CODE_OAUTH_TOKEN` over its Keychain login, so a
+session started with it ignores every switch. To find such sessions, vibecom
+bar reads the *names* of the environment variables of Claude processes running
+under the relay (from the kernel, like `ps`), and runs
+`tmux show-environment -g CLAUDE_CODE_OAUTH_TOKEN` to see whether a tmux
+server still hands the token to new windows. Token values are never stored,
+logged, or compared. When the relay moves such a session, it restarts Claude
+without the variable, so the session continues on the Keychain login vibecom
+bar switched to; the token itself is left untouched.
 
 ## Why Claude keeps ownership
 
@@ -94,6 +125,17 @@ identity, and OAuth renewal. There is no vibecom telemetry endpoint.
 The provider endpoints are internal and undocumented. Compatibility can break
 when providers change them; this is an availability risk, not permission to
 send credentials elsewhere.
+
+### Limit resets
+
+Anthropic only lists an account's limit resets to Claude Code itself. vibecom
+bar therefore reads Claude usage the way Claude Code does: the same endpoint
+with `cedar_ember=1&skip_spend=1`, the account's own Claude Code login token,
+and a `claude-cli/<installed version>` client name. Using a reset sends one
+`POST /api/organizations/<org>/reset_rate_limits` with the grant id, only
+after you confirm it. Codex resets use Codex's own endpoints
+(`/wham/rate-limit-reset-credits` and `/consume`). Nothing is spent
+automatically.
 
 ## Trade-offs
 

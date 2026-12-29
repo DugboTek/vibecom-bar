@@ -62,12 +62,56 @@ session did not move:
 - **Live Handoff is off** — turn it on in Settings. Only sessions started after
   it is on go through the relay; resume older ones with **Adopt an existing
   session**.
-- **`CLAUDE_CODE_OAUTH_TOKEN` is set** — Claude Code then uses that token and
-  ignores the Keychain, so no switch can move the session. Settings shows where
-  it is set. Remove the `export` line from your shell profile, run
-  `launchctl unsetenv CLAUDE_CODE_OAUTH_TOKEN`, then reopen your terminal app
-  (Xirp, Terminal) and start new sessions.
+- **`CLAUDE_CODE_OAUTH_TOKEN` is set** — Claude Code then uses that token's
+  account and ignores the Keychain login, so switching never reaches the
+  session, and it keeps going on the token's account even after that account
+  is used up. Settings shows where the token is set. With auto swap and Live
+  Handoff on, vibecom bar moves these sessions to the active account after
+  their current turn and restarts them without the token. To stop new sessions
+  picking it up:
+  - remove the `export` line from your shell profile;
+  - run `launchctl unsetenv CLAUDE_CODE_OAUTH_TOKEN`;
+  - if you use tmux, or an app that runs sessions in tmux such as Xirp, run
+    `tmux set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN`. A tmux server keeps
+    the environment it was started with, so new windows inherit the token
+    long after it left your profile.
+
+  Sessions started by an older vibecom bar can't drop the token. Settings
+  counts them; exit each one, run `unset CLAUDE_CODE_OAUTH_TOKEN` in that
+  window, then `claude --continue`.
 - A session moves only between turns, after it next goes idle.
+- **Codex is using a shared daemon** — newly launched local Codex sessions use
+  the relay's own Codex process on versions that support `--no-daemon`. If an
+  older session stays queued, exit Codex and resume the conversation once to
+  pick up this change.
+- **It is a scripted run** (`codex exec`, `claude -p`). These are never moved:
+  they exit after their turn, and the next run uses the new login.
+
+## "Codex is paying with credits"
+
+A Codex session is still running on an account whose weekly allowance is used
+up, so Codex is charging that account's purchased credits. The banner names
+the account. With auto swap and Live Handoff on, interactive sessions started
+through the relay move after their current turn. Anything else keeps going
+until it ends: quit it and run `codex resume` to continue on the active
+account, or let a `codex exec` job finish.
+
+## Codex Fast mode turned on by itself
+
+That is **Pace Codex to each reset** (Settings → Codex Pacing). The line under
+the toggle shows the projection behind the choice. Fast mode applies to new
+Codex sessions only and uses included allowance 2.5× faster, so vibecom bar
+turns it on only while your pace would otherwise leave allowance unused at
+the reset. Turn the setting off and the original `service_tier` comes back.
+If you set `service_tier` yourself, vibecom bar leaves it alone.
+
+## A limit reset didn't do anything
+
+The banner and the activity log say what the provider answered. "Nothing to
+reset yet" and "can't use a reset until …" mean the reset was **kept**. A
+Claude reset leaves the weekly reset day where it was. A reset on the account
+Claude Code is signed in to uses that login's token; if it has expired,
+run Claude Code once so it renews, then try again.
 
 ## Claude says "Not logged in"
 
@@ -138,3 +182,13 @@ VIBECOM_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 ```
 
 Official releases use a stable Developer ID signature.
+
+## Understanding local token usage
+
+Open **Analyze token usage** below the hourly chart. Select Today or Last 7 days (rolling 168 hours). Select a row to see the folders, models and effort settings behind it. **Exclude cache reads** reranks rows by other input, cache writes and output. Counts represent local transcript activity. They cannot predict the provider's subscription limits or bill.
+
+Projects combine working directories under the nearest Git root in your home directory, including linked worktrees with standard absolute Git paths. Deleted worktrees and sessions launched outside a repository may appear under their original working folder. Unknown means the transcript lacked the relevant metadata. The app makes suggestions locally and never changes your model or effort.
+
+## Model-specific limits
+
+Auto swap checks shared Claude limits and the requested model's limits. A full Fable window leaves Opus available. The bar uses the latest model reported by a live Claude relay on the active account, falling back to the configured model and then to shared limits. Each relay's reported model is also checked before automatic handoff. Resume existing CLI sessions once to pick up a new relay.

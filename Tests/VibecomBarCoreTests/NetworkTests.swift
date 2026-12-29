@@ -120,13 +120,16 @@ struct UsageRequestTests {
     @Test("sends the OAuth beta header Anthropic's usage endpoint requires")
     func claudeRequestHeaders() async throws {
         let http = StubHTTPClient(json: #"{"five_hour":{"utilization":0.1,"resets_at":null}}"#)
-        let service = UsageService(http: http)
+        let service = UsageService(http: http, claudeUserAgent: "claude-cli/9.9.9 (external, cli)")
 
         _ = try await service.fetchUsage(
             claude: ClaudeCredentials(accessToken: "at-1", scopes: ["user:profile"]), now: .distantPast)
 
         let request = try #require(http.sent.first)
-        #expect(request.url?.absoluteString == "https://api.anthropic.com/api/oauth/usage")
+        // Read as Claude Code reads it, so the limit resets come back too.
+        #expect(request.url?.absoluteString
+            == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == "claude-cli/9.9.9 (external, cli)")
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer at-1")
         #expect(request.value(forHTTPHeaderField: "anthropic-beta") == "oauth-2025-04-20")
     }

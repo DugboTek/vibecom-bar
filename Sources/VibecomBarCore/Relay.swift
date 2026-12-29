@@ -5,19 +5,26 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
     public var id: Int32 { relayPID }
     public let relayPID: Int32
     public var childPID: Int32?
+    public var childRunID: UUID?
     public let provider: Provider
     public var accountKey: String?
     public var sessionID: String?
+    public var model: String?
     public var isIdle: Bool
     public var pendingAccountKey: String?
     public var pendingLabel: String?
     public var updatedAt: Date
+    /// True while the session runs on CLAUDE_CODE_OAUTH_TOKEN instead of the
+    /// Keychain login; its account is then unknown. The relay drops the token
+    /// when it moves the session. Nil from relays that predate this field,
+    /// which cannot drop it.
+    public var usesTokenOverride: Bool?
 
     public init(
         relayPID: Int32, childPID: Int32? = nil, provider: Provider,
         accountKey: String? = nil, sessionID: String? = nil, isIdle: Bool = false,
         pendingAccountKey: String? = nil, pendingLabel: String? = nil,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(), usesTokenOverride: Bool? = nil
     ) {
         self.relayPID = relayPID
         self.childPID = childPID
@@ -28,16 +35,19 @@ public struct RelaySession: Codable, Equatable, Sendable, Identifiable {
         self.pendingAccountKey = pendingAccountKey
         self.pendingLabel = pendingLabel
         self.updatedAt = updatedAt
+        self.usesTokenOverride = usesTokenOverride
     }
 }
 
 public struct RelayCommand: Codable, Equatable, Sendable {
     public let accountKey: String?
     public let label: String
+    public let stopForCredits: Bool?
 
-    public init(accountKey: String?, label: String) {
+    public init(accountKey: String?, label: String, stopForCredits: Bool = false) {
         self.accountKey = accountKey
         self.label = label
+        self.stopForCredits = stopForCredits
     }
 }
 
@@ -45,15 +55,21 @@ public enum RelayLifecycleEvent: String, Codable, Sendable {
     case started
     case active
     case idle
+    case modelChanged
 }
 
 public struct RelayEvent: Codable, Equatable, Sendable {
     public let lifecycle: RelayLifecycleEvent
     public let sessionID: String?
+    public let childRunID: UUID?
 
-    public init(lifecycle: RelayLifecycleEvent, sessionID: String?) {
+    public let model: String?
+
+    public init(lifecycle: RelayLifecycleEvent, sessionID: String?, childRunID: UUID? = nil, model: String? = nil) {
+        self.model = model
         self.lifecycle = lifecycle
         self.sessionID = sessionID
+        self.childRunID = childRunID
     }
 }
 
@@ -175,6 +191,46 @@ public enum RelayFiles {
 }
 
 public enum RelayArguments {
+    public static func claudeModel(_ arguments: [String]) -> String? {
+        let options = arguments.prefix { $0 != "--" }
+        for index in options.indices.reversed() {
+            let argument = options[index]
+            if argument.hasPrefix("--model=") { return String(argument.dropFirst("--model=".count)) }
+            if argument == "--model", options.indices.contains(index + 1) {
+                let value = options[index + 1]
+                if !value.hasPrefix("-") { return value }
+            }
+        }
+        return nil
+    }
+    public static func isLocalCodexTUI(_ arguments: [String]) -> Bool {
+        let utilityCommands: Set<String> = [
+            "agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
+            "app-server", "remote-control", "app", "completion", "update", "doctor",
+            "sandbox", "debug", "queue", "archive", "delete", "migrate-rollouts",
+            "migrate-nfs-db", "unarchive", "exec-server", "features", "help",
+        ]
+        let valued: Set<String> = [
+            "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+            "-C", "--cd", "--add-dir", "-a", "--ask-for-approval", "-i", "--image",
+            "--enable", "--disable", "--local-provider",
+        ]
+        var index = 0
+        var isCommandPosition = true
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument == "--" { break }
+            if ["--remote", "--help", "-h", "--version", "-V"].contains(argument)
+                || argument.hasPrefix("--remote=") { return false }
+            if isCommandPosition && !argument.hasPrefix("-") {
+                if utilityCommands.contains(argument) { return false }
+                isCommandPosition = false
+            }
+            index += valued.contains(argument) ? 2 : 1
+        }
+        return true
+    }
+
     /// The conversation a launch names up front. Xirp starts every Claude
     /// session with `--session-id`, so the relay knows what to resume before
     /// any hook has reported in.
@@ -191,6 +247,32 @@ public enum RelayArguments {
             return value.isEmpty ? nil : value
         }
         return nil
+    }
+
+    /// A non-interactive run (`codex exec`, `claude -p`) answers one prompt
+    /// and exits, and its next run starts on whatever login is current. It
+    /// must never be handed off: resuming it would turn a scripted job into an
+    /// interactive session with no terminal.
+    public static func isOneShot(provider: Provider, arguments: [String]) -> Bool {
+        switch provider {
+        case .claude:
+            return arguments.contains { $0 == "-p" || $0 == "--print" || $0.hasPrefix("--print=") }
+        case .codex:
+            let valued: Set<String> = ["-c", "--config", "-m", "--model", "-p", "--profile", "-s",
+                "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval", "-i", "--image",
+                "--enable", "--disable", "--local-provider"]
+            var index = 0
+            while index < arguments.count {
+                let argument = arguments[index]
+                if argument == "--" { return false }
+                if argument.hasPrefix("-") {
+                    index += valued.contains(argument) ? 2 : 1
+                    continue
+                }
+                return argument == "exec" || argument == "e"
+            }
+            return false
+        }
     }
 
     public static func resume(
@@ -260,30 +342,73 @@ public struct RelayController: @unchecked Sendable {
     private let runtimeDirectory: URL
     private let signal: @Sendable (Int32, Int32) -> Int32
     private let isRelayProcess: @Sendable (Int32) -> Bool
+    private let processArguments: @Sendable (Int32) -> [String]?
+    private let processHasTokenOverride: @Sendable (Int32) -> Bool
 
     public init(
         runtimeDirectory: URL = RelayPaths.runtimeDirectory,
         signal: @escaping @Sendable (Int32, Int32) -> Int32 = { kill($0, $1) },
-        isRelayProcess: @escaping @Sendable (Int32) -> Bool = Self.processIsRelay
+        isRelayProcess: @escaping @Sendable (Int32) -> Bool = Self.processIsRelay,
+        processArguments: @escaping @Sendable (Int32) -> [String]? = Self.processArguments,
+        processHasTokenOverride: @escaping @Sendable (Int32) -> Bool = {
+            Self.processEnvironmentNames($0)?.contains(ClaudeTokenOverride.variable) == true
+        }
     ) {
         self.runtimeDirectory = runtimeDirectory
         self.signal = signal
         self.isRelayProcess = isRelayProcess
+        self.processArguments = processArguments
+        self.processHasTokenOverride = processHasTokenOverride
     }
 
-    @discardableResult
-    public func queueHandoff(from: StoredAccount?, to: StoredAccount) -> Int {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: runtimeDirectory, includingPropertiesForKeys: nil)
-        else { return 0 }
+    /// Claude sessions running on CLAUDE_CODE_OAUTH_TOKEN. Switching the
+    /// Keychain login never reaches them. `movable` ones run under a relay
+    /// that drops the token when it moves the session; `stranded` ones run
+    /// under an older relay that cannot, so only a restart in a shell without
+    /// the token moves them.
+    public func tokenOverrideSessions() -> (movable: Int, stranded: Int) {
+        var movable = 0
+        var stranded = 0
+        for (_, session) in liveSessions() where hasTokenOverride(session) {
+            if session.usesTokenOverride == true { movable += 1 } else { stranded += 1 }
+        }
+        return (movable, stranded)
+    }
 
-        let sourceKey = Self.accountKey(for: from)
+    /// Moves Claude sessions that run on CLAUDE_CODE_OAUTH_TOKEN to `to` after
+    /// their current turn. Their account is unknown, so this is the only way
+    /// account switching can reach them.
+    @discardableResult
+    public func queueTokenHandoff(to: StoredAccount, matching: (RelaySession) -> Bool = { _ in true }) -> Int {
+        guard to.provider == .claude else { return 0 }
         let targetKey = Self.accountKey(for: to)
         var count = 0
+        for (url, session) in liveSessions() where session.usesTokenOverride == true && matching(session) {
+            guard hasTokenOverride(session), !isOneShotSession(session) else { continue }
+            if targetKey != nil, session.pendingAccountKey == targetKey { continue }
+            if send(to: to, key: targetKey, session: session, url: url) { count += 1 }
+        }
+        return count
+    }
+
+    /// Whether the session's Claude process runs on the token. The child is
+    /// checked, not the relay: a relay that moved its session keeps the
+    /// variable itself but no longer passes it on.
+    func hasTokenOverride(_ session: RelaySession) -> Bool {
+        guard session.provider == .claude else { return false }
+        if session.usesTokenOverride == false { return false }
+        return processHasTokenOverride(session.childPID ?? session.relayPID)
+    }
+
+    /// Live relay sessions. A relay that is gone, or whose PID now belongs to
+    /// something else, leaves its files behind; clearing them keeps scans small.
+    private func liveSessions() -> [(URL, RelaySession)] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: runtimeDirectory, includingPropertiesForKeys: nil)
+        else { return [] }
+        var result: [(URL, RelaySession)] = []
         for url in entries where Self.sessionPID(from: url) != nil {
-            guard var session = try? RelayFiles.read(RelaySession.self, from: url) else { continue }
-            // A relay that is gone, or whose PID now belongs to something
-            // else, leaves its files behind; clearing them keeps this scan small.
+            guard let session = try? RelayFiles.read(RelaySession.self, from: url) else { continue }
             guard signal(session.relayPID, 0) == 0, isRelayProcess(session.relayPID) else {
                 for stale in [url, RelayPaths.command(session.relayPID, in: runtimeDirectory),
                               RelayPaths.event(session.relayPID, in: runtimeDirectory)] {
@@ -291,29 +416,180 @@ public struct RelayController: @unchecked Sendable {
                 }
                 continue
             }
-            guard session.provider == to.provider,
-                sourceKey == nil || session.accountKey == sourceKey,
-                signal(session.relayPID, 0) == 0,
-                isRelayProcess(session.relayPID)
+            result.append((url, session))
+        }
+        return result
+    }
+
+    private func send(to: StoredAccount, key: String?, session: RelaySession, url: URL) -> Bool {
+        var session = session
+        let command = RelayCommand(accountKey: key, label: to.label)
+        guard (try? RelayFiles.write(
+            command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil else {
+            return false
+        }
+        session.pendingAccountKey = key
+        session.pendingLabel = to.label
+        session.updatedAt = Date()
+        try? RelayFiles.write(session, to: url)
+        return signal(session.relayPID, SIGUSR1) == 0
+    }
+
+    @discardableResult
+    public func queueHandoff(from: StoredAccount?, to: StoredAccount, matching: (RelaySession) -> Bool = { _ in true }) -> Int {
+        let sourceKey = Self.accountKey(for: from)
+        let targetKey = Self.accountKey(for: to)
+        var count = 0
+        for (url, session) in liveSessions() {
+            guard session.provider == to.provider, matching(session),
+                sourceKey == nil || session.accountKey == sourceKey
             else { continue }
-            let command = RelayCommand(accountKey: targetKey, label: to.label)
-            guard (try? RelayFiles.write(
-                command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil else {
-                continue
-            }
-            session.pendingAccountKey = targetKey
-            session.pendingLabel = to.label
-            session.updatedAt = Date()
-            try? RelayFiles.write(session, to: url)
-            guard signal(session.relayPID, SIGUSR1) == 0 else { continue }
-            count += 1
+            // Scripted runs finish and exit on their own; see isOneShot.
+            if isOneShotSession(session) { continue }
+            // A token session's account is unknown (older relays recorded the
+            // Keychain login instead); queueTokenHandoff handles those.
+            if hasTokenOverride(session) { continue }
+            // Already there, or already asked: asking again on every refresh
+            // would print "switch queued" into the session each time.
+            if targetKey != nil, session.accountKey == targetKey { continue }
+            if targetKey != nil, session.pendingAccountKey == targetKey { continue }
+            if send(to: to, key: targetKey, session: session, url: url) { count += 1 }
         }
         return count
+    }
+
+    /// Stops relayed interactive Codex sessions at their next completed turn.
+    /// Sessions with a handoff already queued are left alone so they can move
+    /// to the account with remaining allowance.
+    @discardableResult
+    public func queueCreditBlock(for account: StoredAccount) -> Int {
+        guard account.provider == .codex, let key = Self.accountKey(for: account) else { return 0 }
+        var count = 0
+        for (url, session) in liveSessions() {
+            guard session.provider == .codex, session.accountKey == key,
+                session.pendingAccountKey == nil
+            else { continue }
+            if isOneShotSession(session) { continue }
+            if let existing = try? RelayFiles.read(RelayCommand.self, from: RelayPaths.command(
+                session.relayPID, in: runtimeDirectory)), existing.stopForCredits == true {
+                continue
+            }
+            let command = RelayCommand(
+                accountKey: nil, label: "credit protection", stopForCredits: true)
+            guard (try? RelayFiles.write(
+                command, to: RelayPaths.command(session.relayPID, in: runtimeDirectory))) != nil
+            else { continue }
+            var updated = session
+            updated.pendingLabel = "credit protection"
+            updated.updatedAt = Date()
+            try? RelayFiles.write(updated, to: url)
+            if signal(session.relayPID, SIGUSR1) == 0 { count += 1 }
+        }
+        return count
+    }
+
+    /// Shared daemon hooks can carry a PID that belongs to an earlier relay.
+    /// Route by exact thread only when a single legacy relay owns it.
+    public func codexHookRecipient(
+        inheritedPID: Int32?, childRunID: UUID?, sessionID: String?
+    ) -> RelaySession? {
+        if let inheritedPID, inheritedPID > 1, isRelayProcess(inheritedPID),
+            let session = try? RelayFiles.read(
+                RelaySession.self, from: RelayPaths.session(inheritedPID, in: runtimeDirectory)),
+            session.relayPID == inheritedPID, session.provider == .codex
+        {
+            if let childRunID, session.childRunID == childRunID { return session }
+            if childRunID == nil, session.childRunID == nil,
+                session.sessionID == nil || sessionID == nil
+            { return session }
+        }
+        guard let sessionID, !sessionID.isEmpty else { return nil }
+        let matches = liveSessions().map(\.1).filter {
+            $0.provider == .codex && $0.sessionID == sessionID && $0.childPID != nil
+        }
+        guard matches.count == 1, let session = matches.first, session.childRunID == nil
+        else { return nil }
+        return session
+    }
+
+    public func latestClaudeModel(for account: StoredAccount) -> String? {
+        guard let key = Self.accountKey(for: account) else { return nil }
+        var latest: RelaySession?
+        for (_, session) in liveSessions() where session.provider == .claude && session.accountKey == key {
+            if session.model != nil && session.updatedAt > (latest?.updatedAt ?? .distantPast) {
+                latest = session
+            }
+        }
+        return latest?.model
     }
 
     private static func sessionPID(from url: URL) -> Int32? {
         guard url.pathExtension == "json" else { return nil }
         return Int32(url.deletingPathExtension().lastPathComponent)
+    }
+
+    /// Read from the live process, so relays started by older builds, which
+    /// do not record it, are covered too.
+    func isOneShotSession(_ session: RelaySession) -> Bool {
+        for pid in [session.childPID, session.relayPID].compactMap({ $0 }) {
+            guard let arguments = processArguments(pid), !arguments.isEmpty else { continue }
+            let cliArguments = Array(arguments.dropFirst())
+            return session.provider == .codex
+                ? !RelayArguments.isLocalCodexTUI(cliArguments)
+                : RelayArguments.isOneShot(provider: session.provider, arguments: cliArguments)
+        }
+        return false
+    }
+
+    /// A process's argv, from the kernel. Nil when it cannot be read.
+    public static func processArguments(_ pid: Int32) -> [String]? {
+        processArgumentsAndEnvironment(pid)?.arguments
+    }
+
+    /// The names of a process's environment variables, never their values.
+    /// Nil when it cannot be read (another user's process, or gone).
+    public static func processEnvironmentNames(_ pid: Int32) -> Set<String>? {
+        guard let environment = processArgumentsAndEnvironment(pid)?.environment else { return nil }
+        return Set(environment.compactMap { entry in
+            entry.firstIndex(of: "=").map { String(entry[..<$0]) }
+        })
+    }
+
+    private static func processArgumentsAndEnvironment(_ pid: Int32)
+        -> (arguments: [String], environment: [String])?
+    {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+        return parseProcArgs(Array(buffer.prefix(size)))
+    }
+
+    /// KERN_PROCARGS2 layout: argc, the executable path, padding, then argc
+    /// argument strings followed by the environment, each NUL-terminated and
+    /// ending at an empty string.
+    static func parseProcArgs(_ buffer: [UInt8]) -> (arguments: [String], environment: [String])? {
+        let size = buffer.count
+        guard size > MemoryLayout<Int32>.size else { return nil }
+        let count = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        var index = MemoryLayout<Int32>.size
+        // Skip the executable path and the padding after it.
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+        var strings: [String] = []
+        while index < size {
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            if index == start, strings.count >= count { break }
+            strings.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        let arguments = Array(strings.prefix(count))
+        let environment = Array(strings.dropFirst(count)).filter { $0.contains("=") }
+        return (arguments, environment)
     }
 
     public static func processIsRelay(_ pid: Int32) -> Bool {
@@ -601,11 +877,15 @@ public enum ClaudeTokenOverride {
 
     public static func sources(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        tmuxHasIt: () -> Bool = tmuxGlobalEnvironmentHasToken
     ) -> [String] {
         var found: [String] = []
         if environment[variable]?.isEmpty == false {
             found.append("the login session (launchctl), so apps opened from the Dock inherit it")
+        }
+        if tmuxHasIt() {
+            found.append("the tmux server's environment, so every new tmux window inherits it")
         }
         for name in profiles {
             guard let text = try? String(contentsOf: home.appendingPathComponent(name), encoding: .utf8)
@@ -620,4 +900,28 @@ public enum ClaudeTokenOverride {
         }
         return found
     }
+
+    /// A tmux server keeps the environment of the shell that started it, so a
+    /// token removed from the shell profile lives on in every new tmux window
+    /// (and in apps that run their sessions in tmux) until the server exits.
+    public static func tmuxGlobalEnvironmentHasToken() -> Bool {
+        let candidates = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+        guard let tmux = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tmux)
+        process.arguments = ["show-environment", "-g", variable]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return false }
+        // Only the name is inspected; the value is never kept.
+        return String(decoding: data.prefix(variable.count + 1), as: UTF8.self) == "\(variable)="
+    }
+
+    /// The command that clears it from a running tmux server.
+    public static let tmuxFix = "tmux set-environment -g -u \(variable)"
 }

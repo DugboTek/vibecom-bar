@@ -22,7 +22,7 @@ enum Snapshot {
         // the main actor exactly as it does in the real menu.
         Task { @MainActor in
             let model = AppModel()
-            model.page = page == "add" ? .addAccount : page == "settings" ? .settings : .accounts
+            model.page = page == "insights" ? .insights : page == "add" ? .addAccount : page == "settings" ? .settings : .accounts
             model.loadPreviewAccounts()
             if countTokens { model.startTokenFeed() }
 
@@ -37,7 +37,7 @@ enum Snapshot {
             let deadline = Date().addingTimeInterval(wait)
             repeat {
                 try? await Task.sleep(for: .milliseconds(100))
-                if countTokens, model.tokens != nil, Date() > deadline.addingTimeInterval(-wait + 0.5) { break }
+                if page != "insights", countTokens, model.tokens != nil, Date() > deadline.addingTimeInterval(-wait + 0.5) { break }
                 window.setContentSize(host.fittingSize)
                 host.layoutSubtreeIfNeeded()
             } while Date() < deadline

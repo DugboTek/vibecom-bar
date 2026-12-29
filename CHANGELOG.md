@@ -2,9 +2,72 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.4] - 2026-12-29
 
 ### Added
+
+- **Gemini allowance in Vibecom.** Pi’s installed pi-usage extension writes
+  its read-only Google AI Ultra quota snapshot to a private local file.
+  Vibecom reads the remaining monthly allowance, reset time, and model usage
+  shares from that file. Google credentials stay in Pi and are never read by
+  Vibecom. Open or refresh /usage in Pi to publish a fresh snapshot.
+
+## [1.0.3] - 2026-12-29
+
+### Added
+
+- **Gemini in Pi account card.** Detects the existing Google AI Ultra login
+  stored by Pi and shows local Gemini token use. It does not copy or replace
+  Pi credentials. Google does not provide Vibecom with quota percentage or
+  reset time for this login, so the card says when those figures are
+  unavailable.
+- **Linked total first.** When Vibecom is signed in, the main token counter
+  shows the linked seven-day total across machines, with this Mac's local
+  today count below it. The linked usage page explains that its current
+  summary API does not provide a machine-by-machine split.
+
+## [1.0.2] - 2026-12-29
+
+### Added
+
+- **One-click limit resets.** Claude and Codex accounts that hold one-time
+  limit resets show the count beside their name. Click it, pick a reset, and
+  confirm to refill that account's limits now; the result is shown and logged.
+  Claude lists each grant with its use-by date (for example a full weekly
+  reset and a Fable reset); Codex spends the credit that expires first.
+  Claude's limit resets are only offered to Claude Code, so Claude usage is
+  now read the way Claude Code reads it.
+- **Auto reset, per account.** In an account's reset menu, turn on "Use a
+  full reset automatically when every account is spent". Once every usable
+  account of that provider is at 99.9%, vibecom bar uses a full limit reset
+  (never a Fable reset) on the opted-in account whose weekly reset is
+  furthest away, the reset that expires first, and auto swap moves to it in
+  the same refresh. It waits if that account's week resets within the hour,
+  tries at most once per account every 30 minutes, and logs, notifies and
+  shows what happened.
+- **Pace Codex to each reset** (Settings → Codex Pacing). Codex weekly
+  allowance left at a reset is lost, while an untouched account keeps its
+  week. With pacing on, new Codex sessions use the account whose running week
+  resets soonest, and Fast mode (`service_tier = "fast"`, which draws included
+  usage at 2.5×) turns on for new sessions whenever your recent pace would
+  leave allowance unused at the reset, and off again when Fast would run out
+  early. The pace comes from the last day of readings, with Fast-mode usage
+  scaled back to Standard so it does not feed itself. Vibecom edits only those
+  two keys in `~/.codex/config.toml`, restores them exactly when pacing turns
+  Fast off, is switched off, or the app quits, and stops managing them if you
+  change `service_tier` yourself.
+- **Credit guard.** Codex keeps working past a spent weekly allowance by
+  spending purchased credits, and a session keeps the account it started on.
+  vibecom bar now reads the rate-limit readings Codex writes into running
+  session transcripts and warns (banner and notification) when sessions are
+  paying with credits, naming the account.
+- **Credit protection.** Opt in to stop a relayed interactive Codex session
+  after its current turn when Vibecom reports the account allowance is spent.
+  Codex app sessions and scripted runs are not controlled.
+- **Local token insights.** See token usage by project, folder, model, and
+  effort, including Gemini Neon sessions from Pi and cache-adjusted totals.
+- **Linked-machine totals.** See the last-seven-days and all-time token totals
+  across projects linked to your Vibecom account.
 
 - One-line install that needs no Xcode:
   `curl -fsSL https://vibecom.build/bar/install.sh | bash`. It verifies the
@@ -18,6 +81,26 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
 - Versioned build metadata and a repository-owned app icon.
 
 ### Fixed
+
+- Claude sessions started with `CLAUDE_CODE_OAUTH_TOKEN` never auto swapped:
+  the token overrides the Keychain login, so they stayed on the token's
+  account after it was used up, and the relay wrongly recorded them as being
+  on the Keychain login. The relay now records them as running on a token,
+  and with auto swap and Live Handoff on, moves them to the active account
+  after their current turn, restarting Claude without the token. Settings
+  also reports a tmux server that still hands the token to new windows, and
+  counts sessions from older relays that only a restart can move.
+- Sessions still running on a used-up account that was no longer the active
+  one were never asked to move, because only an auto swap of the active
+  account queued a handoff. They kept going and spent credits. With auto swap
+  and Live Handoff on, those sessions now move to the active account after
+  their current turn.
+- Live Handoff no longer hands off scripted runs (`codex exec`, `claude -p`).
+  Resuming one turned a job into an interactive session with no terminal; a
+  scripted run exits after its turn and its next run uses the new login. The
+  check reads the live process, so relays started by older builds are covered.
+- Asking running sessions to move is now idempotent: a session already asked,
+  or already on the target account, is not signalled again on each refresh.
 
 - Source builds on a Mac with only the Command Line Tools failed with
   "plugin for module 'SwiftUIMacros' not found". `build-app.sh` now uses an
@@ -84,6 +167,13 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
   switching each provider, and **Show activity log** opens
   `~/Library/Logs/VibecomBar/activity.log`: what every refresh saw and every
   switch it tried. It holds labels and percentages, never tokens.
+
+## [1.0.1] - 2026-12-22
+
+### Fixed
+
+- Codex conversations resumed through Live Handoff can switch accounts again
+  while idle, even if Codex waits for the next prompt to report session start.
 
 ## [1.0.0] - Unreleased
 

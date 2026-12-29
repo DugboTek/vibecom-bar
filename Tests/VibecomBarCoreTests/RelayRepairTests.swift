@@ -162,12 +162,12 @@ struct RelayRepairTests {
             .write(to: home.appendingPathComponent(".zprofile"))
 
         let sources = ClaudeTokenOverride.sources(
-            environment: ["CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"], home: home)
+            environment: ["CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"], home: home, tmuxHasIt: { false })
         #expect(sources.count == 2)
         #expect(sources.last == "~/.zshrc")
-        #expect(ClaudeTokenOverride.sources(environment: [:], home: home) == ["~/.zshrc"])
+        #expect(ClaudeTokenOverride.sources(environment: [:], home: home, tmuxHasIt: { false }) == ["~/.zshrc"])
 
         try Data("export PATH=x\n".utf8).write(to: home.appendingPathComponent(".zshrc"))
-        #expect(ClaudeTokenOverride.sources(environment: [:], home: home).isEmpty)
+        #expect(ClaudeTokenOverride.sources(environment: [:], home: home, tmuxHasIt: { false }).isEmpty)
     }
 }

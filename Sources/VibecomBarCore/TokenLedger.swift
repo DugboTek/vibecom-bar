@@ -4,6 +4,7 @@ import Foundation
 public enum CodingTool: String, Sendable, CaseIterable, Identifiable {
     case claudeCode
     case codex
+    case gemini
 
     public var id: String { rawValue }
 
@@ -11,13 +12,16 @@ public enum CodingTool: String, Sendable, CaseIterable, Identifiable {
         switch self {
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
+        case .gemini: "Gemini"
         }
     }
 }
 
-/// One billable request, derived from a transcript line. Only these counters
+/// One billable request, derived from a transcript line. Only these counters and local grouping metadata
 /// ever leave this file — prompts and responses are never kept.
 public struct TokenEvent: Equatable, Sendable {
+    public let folder: String?
+    public let effort: String?
     public let tool: CodingTool
     public let model: String?
     public let usage: TokenUsage
@@ -25,7 +29,10 @@ public struct TokenEvent: Equatable, Sendable {
     /// List-price cost, or nil when the model has no published rate.
     public let cost: Double?
 
-    public init(tool: CodingTool, model: String?, usage: TokenUsage, timestamp: Date) {
+    public init(tool: CodingTool, model: String?, usage: TokenUsage, timestamp: Date,
+                folder: String? = nil, effort: String? = nil) {
+        self.folder = folder
+        self.effort = effort?.lowercased()
         self.tool = tool
         self.model = model
         self.usage = usage
@@ -66,8 +73,65 @@ public enum ClaudeTranscript {
         return (
             key,
             TokenEvent(
-                tool: .claudeCode, model: message["model"] as? String, usage: tokens, timestamp: timestamp)
+                tool: .claudeCode, model: message["model"] as? String, usage: tokens, timestamp: timestamp,
+                folder: record["cwd"] as? String,
+                effort: record["perTurnEffort"] as? String ?? record["effort"] as? String)
         )
+    }
+}
+
+/// Pi writes one JSONL record per assistant response with aggregate token
+/// counters. Read only metadata and counters from Gemini-backed Pi sessions.
+public struct GeminiTranscript: Sendable {
+    private var provider: String?
+    private var model: String?
+    private var folder: String?
+    private var effort: String?
+
+    public init() {}
+
+    public mutating func consume(_ line: Data) -> (key: String, event: TokenEvent)? {
+        guard line.contains(marker: Data(#""type""#.utf8)),
+            let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+        else { return nil }
+        let type = record["type"] as? String
+        if type == "session" {
+            folder = record["cwd"] as? String ?? folder
+            return nil
+        }
+        if type == "model_change" {
+            provider = record["provider"] as? String ?? provider
+            model = record["modelId"] as? String ?? model
+            return nil
+        }
+        if type == "thinking_level_change" {
+            effort = record["thinkingLevel"] as? String ?? effort
+            return nil
+        }
+        guard type == "message",
+            let message = record["message"] as? [String: Any],
+            message["role"] as? String == "assistant",
+            let usage = message["usage"] as? [String: Any],
+            let timestamp = (message["timestamp"] as? String ?? record["timestamp"] as? String)
+                .flatMap(ISO8601.date(from:))
+        else { return nil }
+
+        let requestProvider = message["provider"] as? String ?? provider
+        let requestModel = message["model"] as? String ?? model
+        let isGemini = requestProvider?.localizedCaseInsensitiveContains("gemini") == true
+            || requestProvider?.localizedCaseInsensitiveContains("google-ai-ultra") == true
+            || requestModel?.localizedCaseInsensitiveContains("gemini") == true
+        guard isGemini, let key = record["id"] as? String else { return nil }
+        let requestEffort = message["providerThinkingLevel"] as? String
+            ?? message["thinkingLevel"] as? String ?? effort
+        let tokens = TokenUsage(
+            inputTokens: int(usage["input"]),
+            outputTokens: int(usage["output"]),
+            cacheReadTokens: int(usage["cacheRead"]),
+            cacheWrite5mTokens: int(usage["cacheWrite"]))
+        return (key, TokenEvent(
+            tool: .gemini, model: requestModel, usage: tokens, timestamp: timestamp,
+            folder: folder, effort: requestEffort))
     }
 }
 
@@ -76,6 +140,8 @@ public enum ClaudeTranscript {
 public struct CodexTranscript: Sendable {
     private var previousTotal: [Int]?
     private var model: String?
+    private var folder: String?
+    private var effort: String?
 
     static let markers = [
         Data(#""token_count""#.utf8), Data(#""turn_context""#.utf8), Data(#""session_meta""#.utf8),
@@ -90,8 +156,10 @@ public struct CodexTranscript: Sendable {
         let payload = record["payload"] as? [String: Any] ?? [:]
         let type = record["type"] as? String
 
-        if type == "session_meta" || type == "turn_context", let model = payload["model"] as? String {
-            self.model = model
+        if type == "session_meta" || type == "turn_context" {
+            model = payload["model"] as? String ?? model
+            folder = payload["cwd"] as? String ?? folder
+            effort = payload["effort"] as? String ?? payload["reasoning_effort"] as? String
             return nil
         }
         guard payload["type"] as? String == "token_count",
@@ -121,7 +189,7 @@ public struct CodexTranscript: Sendable {
                 outputTokens: int(last["output_tokens"]),
                 cacheReadTokens: cached,
                 cacheWrite5mTokens: int(last["cache_write_input_tokens"])),
-            timestamp: timestamp)
+            timestamp: timestamp, folder: folder, effort: effort)
     }
 }
 
@@ -197,10 +265,12 @@ public actor TokenLedger {
         var size: UInt64 = 0
         var modified: Date = .distantPast
         var codex = CodexTranscript()
+        var gemini = GeminiTranscript()
     }
 
     private let claudeRoot: URL
     private let codexRoot: URL
+    private let geminiRoot: URL
     private let calendar: Calendar
     private let lookback: TimeInterval
 
@@ -214,22 +284,33 @@ public actor TokenLedger {
     /// resumed sessions; keyed by message, the largest output wins.
     private var claudeMessages: [String: TokenEvent] = [:]
     private var codexEvents: [TokenEvent] = []
+    private var geminiMessages: [String: TokenEvent] = [:]
 
     public init(
         claudeRoot: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects"),
         codexRoot: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/sessions"),
+        geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".pi/agent/sessions"),
         calendar: Calendar = .current,
         lookback: TimeInterval = 8 * 86_400
     ) {
         self.claudeRoot = claudeRoot
         self.codexRoot = codexRoot
+        self.geminiRoot = geminiRoot
         self.calendar = calendar
         self.lookback = lookback
     }
 
+    private var reading = false
+
     public func update(now: Date = Date()) async -> TokenSummary {
+        // Opening the popover can restart the feed during a background scan.
+        // Never read the same offsets twice while the task group is suspended.
+        guard !reading else { return summarize(now: now) }
+        reading = true
+        defer { reading = false }
         let trace = ProcessInfo.processInfo.environment["VIBECOM_LEDGER_TRACE"] != nil
         var mark = Date()
         func lap(_ label: String) {
@@ -243,6 +324,7 @@ public actor TokenLedger {
             known = [:]
             walk(root: claudeRoot, tool: .claudeCode)
             walk(root: codexRoot, tool: .codex)
+            walk(root: geminiRoot, tool: .gemini)
             lastWalk = now
             walked = true
         }
@@ -270,6 +352,9 @@ public actor TokenLedger {
                 claudeMessages[key] = event
             }
             codexEvents.append(contentsOf: result.codex)
+            for (key, event) in result.gemini {
+                geminiMessages[key] = event
+            }
             files[result.job.path] = result.state
         }
         lap("read+merge (\(claudeMessages.count) claude, \(codexEvents.count) codex)")
@@ -299,6 +384,7 @@ public actor TokenLedger {
         let state: FileState
         let claude: [(String, TokenEvent)]
         let codex: [TokenEvent]
+        let gemini: [(String, TokenEvent)]
     }
 
     /// Walks with plain paths: Foundation's URL enumerator with resource values
@@ -331,6 +417,7 @@ public actor TokenLedger {
         var state = job.state
         var claude: [(String, TokenEvent)] = []
         var codex: [TokenEvent] = []
+        var gemini: [(String, TokenEvent)] = []
         defer {
             state.size = job.size
             state.modified = job.modified
@@ -341,7 +428,7 @@ public actor TokenLedger {
                 contentsOf: URL(fileURLWithPath: job.path), options: [.alwaysMapped]),
             mapped.count > Int(state.offset)
         else {
-            return FileRead(job: job, state: stamped(state, job), claude: [], codex: [])
+            return FileRead(job: job, state: stamped(state, job), claude: [], codex: [], gemini: [])
         }
 
         let consumed: Int = mapped.withUnsafeBytes { raw -> Int in
@@ -361,6 +448,10 @@ public actor TokenLedger {
                         if let parsed = ClaudeTranscript.parse(line) { claude.append(parsed) }
                     case .codex:
                         if let event = state.codex.consume(line) { codex.append(event) }
+                    case .gemini:
+                        if let parsed = state.gemini.consume(line) {
+                            gemini.append(("\(job.path):\(parsed.key)", parsed.event))
+                        }
                     }
                 }
                 cursor = lineEnd + 1
@@ -368,7 +459,8 @@ public actor TokenLedger {
             return cursor
         }
         state.offset = UInt64(consumed)
-        return FileRead(job: job, state: stamped(state, job), claude: claude, codex: codex)
+        return FileRead(
+            job: job, state: stamped(state, job), claude: claude, codex: codex, gemini: gemini)
     }
 
     private static func stamped(_ state: FileState, _ job: ReadJob) -> FileState {
@@ -387,6 +479,16 @@ public actor TokenLedger {
     private func prune(before cutoff: Date) {
         claudeMessages = claudeMessages.filter { $0.value.timestamp >= cutoff }
         codexEvents.removeAll { $0.timestamp < cutoff }
+        geminiMessages = geminiMessages.filter { $0.value.timestamp >= cutoff }
+    }
+
+    public func insights(today: Bool, now: Date = Date()) -> UsageReport {
+        let start = today ? calendar.startOfDay(for: now) : now.addingTimeInterval(-7 * 86400)
+        var report = UsageReport()
+        for event in claudeMessages.values where start...now ~= event.timestamp { report.add(event) }
+        for event in codexEvents where start...now ~= event.timestamp { report.add(event) }
+        for event in geminiMessages.values where start...now ~= event.timestamp { report.add(event) }
+        return report
     }
 
     private func summarize(now: Date) -> TokenSummary {
@@ -415,6 +517,7 @@ public actor TokenLedger {
         // Iterated in place: concatenating them copied every event each tick.
         for event in claudeMessages.values { include(event) }
         for event in codexEvents { include(event) }
+        for event in geminiMessages.values { include(event) }
 
         summary.tokensPerMinute = liveTokens / Int(TokenSummary.liveWindow / 60)
         summary.topModels = models

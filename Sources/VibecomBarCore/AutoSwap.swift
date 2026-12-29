@@ -29,24 +29,24 @@ public struct AutoSwapDecision: Equatable, Sendable {
 /// with the nearest upcoming reset goes first,
 /// so capacity that is about to refill is used before longer-lived capacity.
 public enum AutoSwapPlanner {
-    public static func decisions(in statuses: [AccountStatus], now: Date = Date())
+    public static func decisions(in statuses: [AccountStatus], now: Date = Date(), claudeModel: String? = nil)
         -> [AutoSwapDecision]
     {
-        Provider.allCases.compactMap { decision(for: $0, in: statuses, now: now) }
+        Provider.allCases.compactMap { decision(for: $0, in: statuses, now: now, claudeModel: claudeModel) }
     }
 
     public static func decision(
-        for provider: Provider, in statuses: [AccountStatus], now: Date = Date()
+        for provider: Provider, in statuses: [AccountStatus], now: Date = Date(), claudeModel: String? = nil
     ) -> AutoSwapDecision? {
         let providerStatuses = statuses.filter { $0.account.provider == provider }
-        guard let active = providerStatuses.first(where: \.isActive), isNearLimit(active) else {
+        guard let active = providerStatuses.first(where: \.isActive), isNearLimit(active, claudeModel: claudeModel) else {
             return nil
         }
 
         let available = providerStatuses.filter { status in
-            !status.isActive && isUsableDestination(status) && !isNearLimit(status)
+            !status.isActive && isUsableDestination(status) && !isNearLimit(status, claudeModel: claudeModel) && !relevantWindows(status, claudeModel: claudeModel).isEmpty
         }
-        guard let destination = available.min(by: { preferred($0, over: $1, now: now) }) else {
+        guard let destination = available.min(by: { preferred($0, over: $1, now: now, claudeModel: claudeModel) }) else {
             return nil
         }
 
@@ -57,7 +57,7 @@ public enum AutoSwapPlanner {
     /// the settings page and the activity log can show. Nil when the provider
     /// has no saved accounts.
     public static func explanation(
-        for provider: Provider, in statuses: [AccountStatus], now: Date = Date()
+        for provider: Provider, in statuses: [AccountStatus], now: Date = Date(), claudeModel: String? = nil
     ) -> String? {
         let providerStatuses = statuses.filter { $0.account.provider == provider }
         guard !providerStatuses.isEmpty else { return nil }
@@ -65,17 +65,16 @@ public enum AutoSwapPlanner {
         guard let active = providerStatuses.first(where: \.isActive) else {
             return "\(name): none of your saved accounts is the one signed in, so there is nothing to switch from."
         }
-        guard isNearLimit(active) else {
-            let used = active.snapshot.map { snapshot in
-                UsageFormatter.percent(snapshot.windows.map(\.usedFraction).max() ?? 0)
-            }
+        guard isNearLimit(active, claudeModel: claudeModel) else {
+            let used = relevantWindows(active, claudeModel: claudeModel)
+                .map(\.usedFraction).max().map(UsageFormatter.percent)
             if let used {
                 return "\(name): \(active.account.label) is at \(used); switches at 99%."
             }
             let reason = active.error?.message.lowercased() ?? "reading usage"
             return "\(name): \(active.account.label) usage unknown (\(reason))."
         }
-        if let decision = decision(for: provider, in: statuses, now: now) {
+        if let decision = decision(for: provider, in: statuses, now: now, claudeModel: claudeModel) {
             return "\(name): \(active.account.label) is spent; switching to \(decision.to.label)."
         }
         let others = providerStatuses.filter { !$0.isActive }.map { status -> String in
@@ -90,14 +89,21 @@ public enum AutoSwapPlanner {
     }
 
     /// One account's state for the activity log.
-    public static func logLine(for status: AccountStatus) -> String {
+    public static func logLine(for status: AccountStatus, now: Date = Date()) -> String {
         var parts = ["\(status.account.provider.displayName) \(status.account.label)"]
         if status.isActive { parts.append("ACTIVE") }
         if let windows = status.snapshot?.windows, !windows.isEmpty {
-            parts.append(windows.map { "\($0.label) \(UsageFormatter.percent($0.usedFraction))" }
-                .joined(separator: ", "))
+            parts.append(windows.map { window in
+                let reset = window.resetsAt.map { " (resets in \(UsageFormatter.countdown(to: $0, from: now)))" } ?? ""
+                return "\(window.label) \(UsageFormatter.percent(window.usedFraction))\(reset)"
+            }
+            .joined(separator: ", "))
         } else {
             parts.append("no usage")
+        }
+        if let resets = status.snapshot?.limitResets, !resets.isEmpty {
+            let total = resets.reduce(0) { $0 + $1.remaining }
+            parts.append("\(total) limit reset\(total == 1 ? "" : "s")")
         }
         if let error = status.error { parts.append("error: \(error.message)") }
         return parts.joined(separator: " | ")
@@ -116,15 +122,35 @@ public enum AutoSwapPlanner {
         }
     }
 
-    static func isNearLimit(_ status: AccountStatus) -> Bool {
-        status.snapshot?.windows.contains {
+    public static func isNearLimit(_ status: AccountStatus, claudeModel: String? = nil) -> Bool {
+        relevantWindows(status, claudeModel: claudeModel).contains {
             $0.isExhausted || $0.usedFraction >= 0.99
-        } ?? false
+        }
     }
 
-    private static func preferred(_ lhs: AccountStatus, over rhs: AccountStatus, now: Date) -> Bool {
-        let lhsReset = nextReset(for: lhs, after: now)
-        let rhsReset = nextReset(for: rhs, after: now)
+    public static func relevantWindows(_ status: AccountStatus, claudeModel: String?) -> [UsageWindow] {
+        let windows = status.snapshot?.windows ?? []
+        guard status.account.provider == .claude else { return windows }
+        let family = claudeModel.flatMap(modelFamily)
+        return windows.filter { window in
+            if window.kind != .weeklyModel { return true }
+            guard let family else { return false }
+            return modelFamily(window.id) == family || modelFamily(window.label) == family
+        }
+    }
+
+    private static func modelFamily(_ text: String) -> String? {
+        let families: Set<String> = ["opus", "sonnet", "haiku", "fable", "cowork"]
+        return text.lowercased().split { !$0.isLetter }.map(String.init).first(where: families.contains)
+    }
+
+    private static func preferred(
+        _ lhs: AccountStatus, over rhs: AccountStatus, now: Date, claudeModel: String?
+    ) -> Bool {
+        let left = relevantWindows(lhs, claudeModel: claudeModel)
+        let right = relevantWindows(rhs, claudeModel: claudeModel)
+        let lhsReset = left.compactMap(\.resetsAt).filter { $0 > now }.min()
+        let rhsReset = right.compactMap(\.resetsAt).filter { $0 > now }.min()
         switch (lhsReset, rhsReset) {
         case let (left?, right?) where left != right:
             return left < right
@@ -133,16 +159,13 @@ public enum AutoSwapPlanner {
         case (nil, _?):
             return false
         default:
-            let lhsUsage = lhs.snapshot?.headline?.usedFraction ?? 1
-            let rhsUsage = rhs.snapshot?.headline?.usedFraction ?? 1
+            let lhsUsage = left.map(\.usedFraction).max() ?? 1
+            let rhsUsage = right.map(\.usedFraction).max() ?? 1
             if lhsUsage != rhsUsage { return lhsUsage < rhsUsage }
             return lhs.account.sortIndex < rhs.account.sortIndex
         }
     }
 
-    private static func nextReset(for status: AccountStatus, after now: Date) -> Date? {
-        status.snapshot?.windows.compactMap(\.resetsAt).filter { $0 > now }.min()
-    }
 }
 
 /// Remembers which spent account auto swap last tried to leave. A failed
@@ -162,11 +185,11 @@ public struct AutoSwapAttempts: Sendable {
     public init() {}
 
     /// A changed or recovered active account opens a fresh decision cycle.
-    public mutating func reconcile(with statuses: [AccountStatus]) {
+    public mutating func reconcile(with statuses: [AccountStatus], claudeModel: String? = nil) {
         for provider in Provider.allCases {
             guard let attempt = attempts[provider] else { continue }
             let active = statuses.first { $0.account.provider == provider && $0.isActive }
-            if active?.id != attempt.accountID || !(active.map(AutoSwapPlanner.isNearLimit) ?? false) {
+            if active?.id != attempt.accountID || !(active.map { AutoSwapPlanner.isNearLimit($0, claudeModel: claudeModel) } ?? false) {
                 attempts[provider] = nil
             }
         }

@@ -87,6 +87,66 @@ struct SettingsView: View {
                 }
             }
 
+            group("Codex Pacing") {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pace Codex to each reset")
+                            .font(.system(size: 12))
+                        Text("Uses the account whose week resets soonest, and turns on Fast mode for new sessions when your pace would leave allowance unused at the reset.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Pace Codex to each reset", isOn: $model.preferences.codexPacingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                if model.preferences.codexPacingEnabled {
+                    Divider().padding(.leading, 12)
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: model.codexFastModeOn ? "hare.fill" : "tortoise")
+                            .foregroundStyle(model.codexFastModeOn ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        Text(model.pacingExplanation ?? "Checking your Codex pace…")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                }
+            }
+
+            group("Credit Protection") {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Block Codex credit use")
+                            .font(.system(size: 12))
+                        Text("Stops relayed interactive Codex sessions after their current turn when an account limit is spent.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Block Codex credit use", isOn: $model.preferences.blockCodexCredits)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Text("Applies to Codex CLI sessions launched through Vibecom’s relay. It does not control Codex app sessions or scripted codex exec runs.")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 7)
+            }
+
             group("Live Sessions") {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -110,11 +170,12 @@ struct SettingsView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
 
-                if !model.claudeTokenOverrideSources.isEmpty {
+                if !model.claudeTokenOverrideSources.isEmpty || model.strandedTokenSessions > 0 {
                     Divider().padding(.leading, 12)
                     Label {
-                        Text("CLAUDE_CODE_OAUTH_TOKEN is set in \(model.claudeTokenOverrideSources.joined(separator: " and ")). Claude sessions started with it stay on that token's account and ignore every switch. Remove it, then start new sessions.")
+                        Text(tokenOverrideMessage)
                             .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
@@ -241,6 +302,23 @@ struct SettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
         }
+    }
+
+    private var tokenOverrideMessage: String {
+        var parts: [String] = []
+        let sources = model.claudeTokenOverrideSources
+        if !sources.isEmpty {
+            var text = "CLAUDE_CODE_OAUTH_TOKEN is set in \(sources.joined(separator: " and ")). Claude sessions started with it run on that token's account, which no switch changes; with auto swap and Live Handoff on, Vibecom moves them to your active account after a turn. Remove it to stop new sessions picking it up."
+            if sources.contains(where: { $0.hasPrefix("the tmux") }) {
+                text += " For tmux: \(ClaudeTokenOverride.tmuxFix)"
+            }
+            parts.append(text)
+        }
+        let stranded = model.strandedTokenSessions
+        if stranded > 0 {
+            parts.append("\(stranded) running Claude session\(stranded == 1 ? " uses" : "s use") the token under an older relay that can't drop it. To move \(stranded == 1 ? "it" : "each one"), exit it, run `unset CLAUDE_CODE_OAUTH_TOKEN` in that window, then `claude --continue`.")
+        }
+        return parts.joined(separator: " ")
     }
 
     private var launchAtLogin: Binding<Bool> {

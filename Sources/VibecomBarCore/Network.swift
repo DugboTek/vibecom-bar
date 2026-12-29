@@ -142,25 +142,74 @@ public struct UsageService: Sendable {
     public static let userAgent = "vibecom-bar/1.0 (+https://vibecom.build)"
 
     private let http: HTTPClient
+    private let claudeUserAgent: String
 
-    public init(http: HTTPClient = LiveHTTPClient()) {
+    public init(http: HTTPClient = LiveHTTPClient(), claudeUserAgent: String = ClaudeCodeClient.userAgent) {
         self.http = http
+        self.claudeUserAgent = claudeUserAgent
+    }
+
+    // MARK: Limit resets
+
+    /// Spends one Claude limit reset. `requestID` makes a retry of the same
+    /// click idempotent.
+    public func useLimitReset(
+        claude credentials: ClaudeCredentials, organizationUUID: String, grantID: String,
+        requestID: String
+    ) async throws -> LimitResetOutcome {
+        guard ClaudeLimitResets.isValidGrantID(grantID) else {
+            throw UsageError.parse("malformed reset id")
+        }
+        let request = ClaudeLimitResets.claimRequest(
+            accessToken: credentials.accessToken, organizationUUID: organizationUUID,
+            grantID: grantID, requestID: requestID, userAgent: claudeUserAgent)
+        return try ClaudeLimitResets.outcome(from: try await perform(request))
+    }
+
+    public func limitResets(codex credentials: CodexCredentials) async throws -> [LimitReset] {
+        var request = URLRequest(url: CodexLimitResets.listURL)
+        codexHeaders(&request, credentials)
+        return try CodexLimitResets.credits(from: try await perform(request))
+    }
+
+    /// Spends one Codex reset credit; `creditID` nil lets Codex pick.
+    public func useLimitReset(
+        codex credentials: CodexCredentials, creditID: String?, requestID: String
+    ) async throws -> LimitResetOutcome {
+        var request = URLRequest(url: CodexLimitResets.consumeURL)
+        request.httpMethod = "POST"
+        codexHeaders(&request, credentials)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body = ["redeem_request_id": requestID]
+        if let creditID, !creditID.isEmpty { body["credit_id"] = creditID }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return try CodexLimitResets.outcome(from: try await perform(request))
+    }
+
+    private func codexHeaders(_ request: inout URLRequest, _ credentials: CodexCredentials) {
+        request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(credentials.accountID ?? "", forHTTPHeaderField: "ChatGPT-Account-Id")
+        request.setValue(UsageService.userAgent, forHTTPHeaderField: "User-Agent")
     }
 
     public func fetchUsage(claude credentials: ClaudeCredentials, now: Date) async throws -> UsageSnapshot {
         guard credentials.canReadUsage else { throw UsageError.needsProfileScope }
 
-        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        // Read the way Claude Code reads it, so the response includes the
+        // account's limit resets; see ClaudeCodeClient.
+        var request = URLRequest(url: URL(
+            string: "https://api.anthropic.com/api/oauth/usage?\(ClaudeLimitResets.usageQuery)")!)
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        request.setValue(UsageService.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(claudeUserAgent, forHTTPHeaderField: "User-Agent")
 
         let data = try await perform(request)
         do {
             var snapshot = try ClaudeUsageParser.snapshot(from: data, fetchedAt: now)
             snapshot = UsageSnapshot(
                 provider: .claude, windows: snapshot.windows,
-                plan: credentials.subscriptionType, email: nil, accountID: nil, fetchedAt: now)
+                plan: credentials.subscriptionType, email: nil, accountID: nil, fetchedAt: now,
+                limitResets: snapshot.limitResets)
             return snapshot
         } catch let error as UsageParseError {
             throw UsageError.parse(String(describing: error))

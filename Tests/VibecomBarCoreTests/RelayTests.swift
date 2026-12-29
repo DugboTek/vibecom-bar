@@ -32,6 +32,65 @@ struct RelayTests {
 
     private enum RelayTestError: Error { case timedOut }
 
+    @Test("Codex transcript fallback waits for a fresh completed turn")
+    func codexTranscriptCompletion() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("thread.jsonl")
+        let started = #"{"timestamp":"2026-12-23T02:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}"#
+        let completed = #"{"timestamp":"2026-12-23T02:00:05.000Z","type":"event_msg","payload":{"type":"task_complete"}}"#
+        let later = #"{"timestamp":"2026-12-23T02:00:06.000Z","type":"event_msg","payload":{"type":"task_started"}}"#
+        let boundary = try #require(ISO8601DateFormatter().date(from: "2026-12-23T01:59:59Z"))
+        try Data("\(started)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+        try Data("\(started)\n\(completed)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) != nil)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary.addingTimeInterval(10)) == nil)
+        try Data("\(started)\n\(completed)\n\(later)\n".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+        try Data("\(started)\n\(completed)\n{".utf8).write(to: file)
+        #expect(CodexTurnBoundary.completion(in: file, after: boundary) == nil)
+    }
+
+    @Test("Only local interactive Codex launches are isolated from the daemon")
+    func localCodexLaunches() {
+        #expect(RelayArguments.isLocalCodexTUI(["-C", "/tmp/work", "resume", "thread"]))
+        #expect(RelayArguments.isLocalCodexTUI(["--model", "exec", "prompt text"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["-C", "/tmp/work", "exec", "prompt"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["resume", "thread", "--remote=unix://"]))
+        #expect(!RelayArguments.isLocalCodexTUI(["--version"]))
+    }
+
+    @Test("A stale daemon PID routes only to a unique legacy relay for that thread")
+    func staleDaemonHookRouting() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = RelayController(
+            runtimeDirectory: root, signal: { _, _ in 0 }, isRelayProcess: { $0 != 91 })
+        var session = RelaySession(relayPID: 92, childPID: 102, provider: .codex, sessionID: "thread")
+        let file = RelayPaths.session(92, in: root)
+        try RelayFiles.write(session, to: file)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread")?.relayPID == 92)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "other") == nil)
+        let duplicate = RelayPaths.session(93, in: root)
+        try RelayFiles.write(
+            RelaySession(relayPID: 93, childPID: 103, provider: .codex, sessionID: "thread"),
+            to: duplicate)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread") == nil)
+        try FileManager.default.removeItem(at: duplicate)
+        session.childRunID = UUID()
+        try RelayFiles.write(session, to: file)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 91, childRunID: nil, sessionID: "thread") == nil)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 92, childRunID: UUID(), sessionID: "thread") == nil)
+        #expect(controller.codexHookRecipient(
+            inheritedPID: 92, childRunID: session.childRunID, sessionID: "new-thread")?.relayPID == 92)
+    }
+
     @Test("Codex resume keeps launch flags and never replays the prompt")
     func codexResumeArguments() {
         let result = RelayArguments.resume(
@@ -241,6 +300,10 @@ struct RelayTests {
         try FileManager.default.createSymbolicLink(at: shim, withDestinationURL: relay)
         let script = """
         #!/bin/sh
+        if [ "$1" = "--help" ]; then
+            printf '  --no-daemon\\n'
+            exit 0
+        fi
         printf '%s\\n' "$*" >> "$VIBECOM_TEST_LOG"
         trap 'exit 0' TERM
         while :; do sleep 0.05; done
@@ -282,6 +345,9 @@ struct RelayTests {
             boundary.arguments = ["boundary", "codex", "idle"]
             var boundaryEnvironment = environment
             boundaryEnvironment["VIBECOM_RELAY_PID"] = String(relayPID)
+            let child = try RelayFiles.read(
+                RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+            boundaryEnvironment["VIBECOM_RELAY_CHILD_RUN_ID"] = try #require(child.childRunID).uuidString
             boundary.environment = boundaryEnvironment
             let input = Pipe()
             boundary.standardInput = input
@@ -299,8 +365,34 @@ struct RelayTests {
             let launches = try String(contentsOf: log, encoding: .utf8)
                 .split(separator: "\n").map(String.init)
             #expect(launches[0].contains("do not replay me"))
-            #expect(launches[1] == "-C /tmp/project resume thread-42 --no-alt-screen")
+            #expect(launches[0].hasPrefix("--no-daemon "))
+            #expect(launches[1] == "--no-daemon -C /tmp/project resume thread-42 --no-alt-screen")
             #expect(!launches[1].contains("do not replay me"))
+
+            try await waitUntil {
+                guard let session = try? RelayFiles.read(
+                    RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+                else { return false }
+                return session.pendingAccountKey == nil && session.accountKey == "next"
+            }
+            // Codex may wait for input before emitting SessionStart for the
+            // replacement. Queue another swap without delivering any hook.
+            try RelayFiles.write(
+                RelayCommand(accountKey: "third", label: "third@example.com"),
+                to: RelayPaths.command(relayPID, in: runtime))
+            #expect(kill(relayPID, SIGUSR1) == 0)
+            try await waitUntil {
+                guard let session = try? RelayFiles.read(
+                    RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+                else { return false }
+                let launchCount = ((try? String(contentsOf: log, encoding: .utf8)) ?? "")
+                    .split(separator: "\n").count
+                return session.pendingAccountKey == nil && session.accountKey == "third" && launchCount == 3
+            }
+            let repeatedLaunches = try String(contentsOf: log, encoding: .utf8)
+                .split(separator: "\n").map(String.init)
+            #expect(repeatedLaunches.count == 3)
+            #expect(repeatedLaunches.last == "--no-daemon -C /tmp/project resume thread-42 --no-alt-screen")
         } catch {
             if let session = try? RelayFiles.read(
                 RelaySession.self, from: RelayPaths.session(relayPID, in: runtime)),
@@ -315,5 +407,82 @@ struct RelayTests {
             let child = session.childPID
         { _ = kill(child, SIGTERM) }
         process.waitUntilExit()
+    }
+
+    @Test("moving a Claude session started with CLAUDE_CODE_OAUTH_TOKEN drops the token")
+    func tokenSessionMovesOffTheToken() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = root.appendingPathComponent("runtime", isDirectory: true)
+        let log = root.appendingPathComponent("launches.txt")
+        let fake = root.appendingPathComponent("fake-claude")
+        let relay = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/debug/VibecomRelay")
+        guard FileManager.default.isExecutableFile(atPath: relay.path) else { return }
+        let shim = root.appendingPathComponent("claude")
+        try FileManager.default.createSymbolicLink(at: shim, withDestinationURL: relay)
+        let script = """
+        #!/bin/sh
+        printf 'token=%s\\n' "${CLAUDE_CODE_OAUTH_TOKEN:-none}" >> "$VIBECOM_TEST_LOG"
+        trap 'exit 0' TERM
+        while :; do sleep 0.05; done
+        """
+        try Data(script.utf8).write(to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+
+        let process = Process()
+        process.executableURL = shim
+        process.arguments = ["--resume", "old-session"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["VIBECOM_RELAY_RUNTIME_DIR"] = runtime.path
+        environment["VIBECOM_RELAY_ORIGINAL"] = fake.path
+        environment["VIBECOM_TEST_LOG"] = log.path
+        environment["CLAUDE_CODE_OAUTH_TOKEN"] = "test-token"
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let relayPID = process.processIdentifier
+        func lines() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        func session() -> RelaySession? {
+            try? RelayFiles.read(RelaySession.self, from: RelayPaths.session(relayPID, in: runtime))
+        }
+        defer {
+            if let child = session()?.childPID { _ = kill(child, SIGTERM) }
+            _ = kill(relayPID, SIGTERM)
+            process.waitUntilExit()
+        }
+
+        try await waitUntil { session() != nil && lines().count == 1 }
+        #expect(lines() == ["token=test-token"])
+        #expect(session()?.usesTokenOverride == true)
+        #expect(session()?.accountKey == nil)
+
+        try RelayFiles.write(
+            RelayCommand(accountKey: "next", label: "next@example.com"),
+            to: RelayPaths.command(relayPID, in: runtime))
+        #expect(kill(relayPID, SIGUSR1) == 0)
+        let boundary = Process()
+        boundary.executableURL = relay
+        boundary.arguments = ["boundary", "claude", "idle"]
+        var boundaryEnvironment = environment
+        boundaryEnvironment["VIBECOM_RELAY_PID"] = String(relayPID)
+        boundary.environment = boundaryEnvironment
+        let input = Pipe()
+        boundary.standardInput = input
+        boundary.standardOutput = FileHandle.nullDevice
+        boundary.standardError = FileHandle.nullDevice
+        try boundary.run()
+        input.fileHandleForWriting.write(Data("{\"session_id\":\"session-7\"}".utf8))
+        try input.fileHandleForWriting.close()
+        boundary.waitUntilExit()
+
+        try await waitUntil { lines().count >= 2 && session()?.usesTokenOverride == false }
+        #expect(lines()[1] == "token=none")
+        #expect(session()?.accountKey == "next")
     }
 }

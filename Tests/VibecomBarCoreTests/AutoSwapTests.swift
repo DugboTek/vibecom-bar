@@ -9,7 +9,8 @@ struct AutoSwapTests {
 
     private func status(
         _ label: String, provider: Provider = .claude, active: Bool = false,
-        used: Double, resetIn: TimeInterval?, error: AccountError? = nil, sortIndex: Int = 0
+        used: Double, resetIn: TimeInterval?, error: AccountError? = nil, sortIndex: Int = 0,
+        fable: Double? = nil
     ) -> AccountStatus {
         let account = StoredAccount(
             provider: provider, label: label, identity: AccountIdentity(email: label),
@@ -23,9 +24,26 @@ struct AutoSwapTests {
                         id: "weekly", label: "Weekly", kind: .weekly,
                         usedFraction: used,
                         resetsAt: resetIn.map { Self.now.addingTimeInterval($0) })
-                ],
+                ] + (fable.map {
+                    [UsageWindow(id: "weekly_scoped:Fable", label: "Weekly (Fable)", kind: .weeklyModel,
+                                 usedFraction: $0, resetsAt: Self.now.addingTimeInterval(60))]
+                } ?? []),
                 plan: nil, email: label, accountID: nil, fetchedAt: Self.now),
             error: error, isActive: active)
+    }
+
+    @Test("A full Fable quota leaves Opus capacity available")
+    func claudeUsesRequestedModel() {
+        let statuses = [
+            status("spent", active: true, used: 1, resetIn: 3600, fable: 0.72),
+            status("backup", used: 0.54, resetIn: 7200, fable: 0.99),
+            status("other", used: 0.60, resetIn: 10800, fable: 0.99),
+        ]
+        #expect(AutoSwapPlanner.decision(
+            for: .claude, in: statuses, now: Self.now, claudeModel: "claude-opus-5-6")?.to.label == "backup")
+        #expect(AutoSwapPlanner.decision(
+            for: .claude, in: statuses, now: Self.now, claudeModel: "claude-fable-5") == nil)
+        #expect(AutoSwapPlanner.decision(for: .claude, in: statuses, now: Self.now)?.to.label == "backup")
     }
 
     @Test("chooses the available account whose reset is soonest")
@@ -133,8 +151,9 @@ struct AutoSwapTests {
     @Test("describes each account for the activity log without any token")
     func logLines() {
         let line = AutoSwapPlanner.logLine(
-            for: status("main", active: true, used: 0.5, resetIn: 60, error: .rateLimited))
-        #expect(line == "Claude Code main | ACTIVE | Weekly 50% | error: Rate limited — retrying")
+            for: status("main", active: true, used: 0.5, resetIn: 7200, error: .rateLimited),
+            now: Self.now)
+        #expect(line == "Claude Code main | ACTIVE | Weekly 50% (resets in 2h 0m) | error: Rate limited — retrying")
     }
 
     @Test("plans Claude and Codex independently")

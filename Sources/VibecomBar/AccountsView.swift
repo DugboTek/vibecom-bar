@@ -8,10 +8,25 @@ struct AccountsView: View {
         VStack(alignment: .leading, spacing: 10) {
             TokensCard(
                 summary: model.tokens, ticker: model.ticker, isCounting: model.isCountingTokens,
-                standing: model.vibecomStanding)
+                standing: model.vibecomStanding) { model.page = .insights }
+
+            GeminiUsageCard(summary: model.tokens)
 
             if let failure = model.switchFailure {
                 SwitchFailureBanner(message: failure) { model.dismissSwitchFailure() }
+            }
+
+            if let warning = model.creditBurnWarning {
+                SwitchFailureBanner(message: warning) { model.dismissCreditBurnWarning() }
+            }
+            if let notice = model.creditBlockNotice {
+                SwitchFailureBanner(message: notice) {}
+            }
+
+            if let result = model.limitResetResult {
+                SwitchFailureBanner(message: result.message, isWarning: result.failed) {
+                    model.dismissLimitResetResult()
+                }
             }
 
             if model.hasAccounts {
@@ -55,6 +70,7 @@ private struct AccountRow: View {
     @State private var isHovering = false
     @State private var isRenaming = false
     @State private var draftName = ""
+    @State private var pendingReset: LimitReset?
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -86,6 +102,81 @@ private struct AccountRow: View {
             }
         }
         .contextMenu { menu }
+        .alert(
+            pendingReset.map { "Use a \($0.shortName) on \(status.account.label)?" } ?? "",
+            isPresented: Binding(
+                get: { pendingReset != nil }, set: { if !$0 { pendingReset = nil } })
+        ) {
+            Button("Cancel", role: .cancel) { pendingReset = nil }
+            Button("Use Reset") {
+                if let reset = pendingReset {
+                    Task { await model.useLimitReset(reset, on: status) }
+                }
+                pendingReset = nil
+            }
+        } message: {
+            if let reset = pendingReset {
+                Text(Self.confirmation(reset, status: status))
+            }
+        }
+    }
+
+    /// One button per account: how many resets it holds, and a menu to use one.
+    private func resetMenu(_ resets: [LimitReset]) -> some View {
+        let total = resets.reduce(0) { $0 + $1.remaining }
+        return Menu {
+            ForEach(resets) { reset in
+                Button(Self.menuTitle(reset)) { pendingReset = reset }
+            }
+            if resets.contains(where: { $0.kind == .full }) {
+                Divider()
+                Toggle(
+                    "Use a full reset automatically when every \(status.account.provider.displayName) account is spent",
+                    isOn: Binding(
+                        get: { model.isAutoResetOn(for: status) },
+                        set: { model.setAutoReset($0, for: status) }))
+            }
+        } label: {
+            if model.resettingAccountID == status.id {
+                ProgressView().controlSize(.mini)
+            } else {
+                Pill(
+                    text: total == 1 ? "1 reset" : "\(total) resets",
+                    systemImage: "arrow.counterclockwise", tint: Color(brand.accent))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(model.resettingAccountID != nil)
+        .help("Use a one-time reset to refill this account's limits now")
+        .accessibilityLabel("\(total) limit reset\(total == 1 ? "" : "s") for \(status.account.label)")
+    }
+
+    static func menuTitle(_ reset: LimitReset) -> String {
+        var parts = [reset.title]
+        if reset.remaining > 1 { parts.append("\(reset.remaining) left") }
+        if let expires = reset.expiresAt {
+            parts.append("use by \(expires.formatted(.dateTime.month(.abbreviated).day()))")
+        }
+        if !reset.usableNow { parts.append("not yet usable") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func confirmation(_ reset: LimitReset, status: AccountStatus) -> String {
+        var lines = [reset.effect(for: status.account.provider)]
+        if let weekly = status.snapshot?.windows.first(where: { $0.kind == .weekly }) {
+            var line = "Weekly is at \(UsageFormatter.percent(weekly.usedFraction))"
+            if let resetsAt = weekly.resetsAt {
+                line += " and resets on its own in \(UsageFormatter.countdown(to: resetsAt, from: Date()))"
+            }
+            lines.append(line + ".")
+        }
+        if !reset.usableNow {
+            lines.append("The provider says it can't be used yet; if so, it is kept.")
+        }
+        lines.append("This uses the reset and can't be undone.")
+        return lines.joined(separator: " ")
     }
 
     private var titleRow: some View {
@@ -108,12 +199,8 @@ private struct AccountRow: View {
 
             Spacer(minLength: 4)
 
-            if let resets = status.snapshot?.resetCredits, resets.available > 0 {
-                Pill(text: resets.summary, systemImage: "arrow.counterclockwise", tint: Color(brand.accent))
-                    .help(
-                        resets.usableNow > 0
-                            ? "\(resets.summary) available — you can reset a spent limit now."
-                            : "\(resets.summary) available — usable once this account hits a limit.")
+            if let resets = status.snapshot?.limitResets, !resets.isEmpty {
+                resetMenu(resets)
             }
 
             if status.isActive {
@@ -206,14 +293,15 @@ private struct AccountRow: View {
 /// Why the last switch did not happen, kept on screen until dismissed.
 private struct SwitchFailureBanner: View {
     let message: String
+    var isWarning = true
     let dismiss: () -> Void
 
     var body: some View {
         Card {
             HStack(alignment: .top, spacing: 7) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(isWarning ? .orange : .green)
                     .padding(.top, 1)
                 Text(message)
                     .font(.system(size: 11))
@@ -295,7 +383,7 @@ private struct EmptyState: View {
                 Text("Add your accounts")
                     .font(.system(size: 13, weight: .semibold))
                 Text(
-                    "Add each Claude and Codex account once. vibecom keeps their logins in your keychain and shows every limit here."
+                    "Add each Claude and Codex account once. Vibecom keeps their logins in Keychain and reads Gemini in Pi from your existing Pi login."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
