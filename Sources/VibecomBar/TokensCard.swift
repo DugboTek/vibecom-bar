@@ -40,12 +40,20 @@ struct TokensCard: View {
     private func activity(_ summary: TokenSummary) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("ON THIS MAC · TODAY")
+                Text(standing.map { _ in "ALL LINKED MACHINES · 7 DAYS" } ?? "ON THIS MAC · TODAY")
                     .font(.system(size: 9, weight: .semibold))
                     .tracking(0.35)
                     .foregroundStyle(.tertiary)
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    TickerNumber(ticker: ticker)
+                    if let standing {
+                        Text(UsageFormatter.fullTokens(standing.weekly.tokens))
+                            .font(.system(size: 21, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                    } else {
+                        TickerNumber(ticker: ticker)
+                    }
                     Text("tokens")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -59,6 +67,17 @@ struct TokensCard: View {
     }
 
     private func activityBreakdown(_ summary: TokenSummary) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+        if standing != nil {
+            HStack(spacing: 4) {
+                Image(systemName: "desktopcomputer")
+                Text("This Mac · today")
+                Spacer()
+                Text(UsageFormatter.tokens(summary.today.tokens)).monospacedDigit()
+            }
+            .font(.system(size: 9, weight: .medium))
+            .foregroundStyle(.secondary)
+        }
         HStack(spacing: 10) {
             ForEach(CodingTool.allCases) { tool in
                 let tokens = summary.byTool[tool]?.tokens ?? 0
@@ -79,6 +98,7 @@ struct TokensCard: View {
                 .help("Estimated list API value; subscriptions are not billed this amount.")
         }
         .font(.system(size: 10))
+        }
     }
 
     @ViewBuilder
@@ -185,6 +205,53 @@ struct TokensCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct GeminiUsageCard: View {
+    let summary: TokenSummary?
+    @State private var connected = Self.hasPiGeminiLogin()
+
+    var body: some View {
+        Card {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: connected ? "sparkles" : "sparkles.rectangle.stack")
+                    .foregroundStyle(.purple)
+                    .frame(width: 17)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Gemini · Pi").font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        Text(connected ? "CONNECTED" : "NOT CONNECTED")
+                            .font(.system(size: 8, weight: .semibold))
+                            .tracking(0.25)
+                            .foregroundStyle(connected ? .secondary : .tertiary)
+                    }
+                    HStack(spacing: 5) {
+                        Text("Today")
+                        Text(UsageFormatter.tokens(summary?.byTool[.gemini]?.tokens ?? 0)).monospacedDigit()
+                        Text("tokens")
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    Text("Quota percentage and reset time aren’t available from Google’s Pi login feed.")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }.padding(10)
+        }
+        .onAppear { connected = Self.hasPiGeminiLogin() }
+    }
+
+    private static func hasPiGeminiLogin() -> Bool {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".pi/agent/auth.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let account = object["google-ai-ultra"] as? [String: Any]
+        else { return false }
+        return account["access"] != nil || account["refresh"] != nil
     }
 }
 

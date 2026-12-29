@@ -2,6 +2,20 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-29
+
+### Added
+
+- **Gemini in Pi account card.** Detects the existing Google AI Ultra login
+  stored by Pi and shows local Gemini token use. It does not copy or replace
+  Pi credentials. Google does not provide Vibecom with quota percentage or
+  reset time for this login, so the card says when those figures are
+  unavailable.
+- **Linked total first.** When Vibecom is signed in, the main token counter
+  shows the linked seven-day total across machines, with this Mac's local
+  today count below it. The linked usage page explains that its current
+  summary API does not provide a machine-by-machine split.
+
 ## [1.0.2] - 2026-12-29
 
 ### Added

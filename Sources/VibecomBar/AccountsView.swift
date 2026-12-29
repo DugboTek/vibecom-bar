@@ -10,6 +10,8 @@ struct AccountsView: View {
                 summary: model.tokens, ticker: model.ticker, isCounting: model.isCountingTokens,
                 standing: model.vibecomStanding) { model.page = .insights }
 
+            GeminiUsageCard(summary: model.tokens)
+
             if let failure = model.switchFailure {
                 SwitchFailureBanner(message: failure) { model.dismissSwitchFailure() }
             }
@@ -381,7 +383,7 @@ private struct EmptyState: View {
                 Text("Add your accounts")
                     .font(.system(size: 13, weight: .semibold))
                 Text(
-                    "Add each Claude and Codex account once. vibecom keeps their logins in your keychain and shows every limit here."
+                    "Add each Claude and Codex account once. Vibecom keeps their logins in Keychain and reads Gemini in Pi from your existing Pi login."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)

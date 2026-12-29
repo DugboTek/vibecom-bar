@@ -89,6 +89,10 @@ struct InsightsView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Text("Vibecom’s linked summary currently combines machines and doesn’t provide a per-machine split.")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }.padding(10)
             }
         } else {
