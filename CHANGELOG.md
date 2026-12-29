@@ -2,7 +2,7 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.2] - 2026-12-29
 
 ### Added
 
@@ -37,6 +37,13 @@ All notable changes follow [Semantic Versioning](https://semver.org/).
   vibecom bar now reads the rate-limit readings Codex writes into running
   session transcripts and warns (banner and notification) when sessions are
   paying with credits, naming the account.
+- **Credit protection.** Opt in to stop a relayed interactive Codex session
+  after its current turn when Vibecom reports the account allowance is spent.
+  Codex app sessions and scripted runs are not controlled.
+- **Local token insights.** See token usage by project, folder, model, and
+  effort, including Gemini Neon sessions from Pi and cache-adjusted totals.
+- **Linked-machine totals.** See the last-seven-days and all-time token totals
+  across projects linked to your Vibecom account.
 
 - One-line install that needs no Xcode:
   `curl -fsSL https://vibecom.build/bar/install.sh | bash`. It verifies the
