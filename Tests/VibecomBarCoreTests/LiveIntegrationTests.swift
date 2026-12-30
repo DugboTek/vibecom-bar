@@ -240,6 +240,9 @@ struct LiveParityTests {
                         messages[key] = event
                     case .codex:
                         if let event = codex.consume(Data(line)) { total += event.usage.total }
+                    case .gemini:
+                        // Parity is only checked against the Claude and Codex lists above.
+                        continue
                     }
                 }
                 total += messages.values.reduce(0) { $0 + $1.usage.total }

@@ -192,3 +192,26 @@ Projects combine working directories under the nearest Git root in your home dir
 ## Model-specific limits
 
 Auto swap checks shared Claude limits and the requested model's limits. A full Fable window leaves Opus available. The bar uses the latest model reported by a live Claude relay on the active account, falling back to the configured model and then to shared limits. Each relay's reported model is also checked before automatic handoff. Resume existing CLI sessions once to pick up a new relay.
+
+## The other user (Serve Another User) is paused or not signed in
+
+Open **Settings → Serve Another User** and read the status line:
+
+- **Paused: … has no Compass token.** The active Claude account has no token
+  to share. Run `claude setup-token` signed in as that account, then choose
+  **Set Compass Token…** from the account's right-click menu.
+- **Paused: no saved Claude account is active.** Claude Code is signed in as an
+  account vibecom bar doesn't have saved, or is signed out. Choose **Use** on a
+  saved account.
+- **A file vibecom bar did not write is at …; not touching it.** Something
+  other than vibecom bar's own token file is at that path: a file you made, a
+  symlink, or a file left behind if vibecom bar was killed mid-write. Move or
+  delete it yourself, or choose another path ending in `.token`.
+- **The folder … doesn't exist / belongs to another user / Anyone can write
+  to …** The one-time setup in the README hasn't been done, or the folder's
+  owner or mode changed. vibecom bar never fixes this itself because it needs
+  `sudo`.
+
+The file is removed whenever there is nothing safe to serve, so the other
+user stops instead of running on the wrong account. **Show activity log**
+lists each change by account name.

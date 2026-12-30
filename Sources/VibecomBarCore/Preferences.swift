@@ -22,6 +22,14 @@ public struct Preferences: Codable, Equatable, Sendable {
     /// Accounts allowed to use a full limit reset by themselves once every
     /// account of their provider is spent. See AutoResetPlanner.
     public var autoResetAccountIDs: [UUID] = []
+    /// Write the active Claude account's setup-token to a file another macOS
+    /// user on this Mac reads. Off until the user turns it on.
+    public var serveLocalUserEnabled: Bool = false
+    public var serveLocalUserPath: String = ServeSettings.defaultPath
+    /// Write an access-only copy of the active Codex login for that user. Off
+    /// until turned on; separate from the Claude switch.
+    public var serveCodexEnabled: Bool = false
+    public var serveCodexPath: String = ServeSettings.codexDefaultPath
 
     public init() {}
 
@@ -39,6 +47,12 @@ public struct Preferences: Codable, Equatable, Sendable {
         codexPacingEnabled = try values.decodeIfPresent(Bool.self, forKey: .codexPacingEnabled) ?? false
         blockCodexCredits = try values.decodeIfPresent(Bool.self, forKey: .blockCodexCredits) ?? false
         autoResetAccountIDs = try values.decodeIfPresent([UUID].self, forKey: .autoResetAccountIDs) ?? []
+        serveLocalUserEnabled = try values.decodeIfPresent(Bool.self, forKey: .serveLocalUserEnabled) ?? false
+        serveLocalUserPath =
+            try values.decodeIfPresent(String.self, forKey: .serveLocalUserPath) ?? ServeSettings.defaultPath
+        serveCodexEnabled = try values.decodeIfPresent(Bool.self, forKey: .serveCodexEnabled) ?? false
+        serveCodexPath =
+            try values.decodeIfPresent(String.self, forKey: .serveCodexPath) ?? ServeSettings.codexDefaultPath
         refreshInterval = storedRefreshInterval
     }
 
@@ -56,7 +70,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         case storedRefreshInterval = "refreshInterval"
         case menuBarStyle, alertThresholds, notifyOnReset, showInactiveAccounts, launchAtLogin,
             blurAccountNames, autoSwapEnabled, liveRelayEnabled, codexPacingEnabled, blockCodexCredits,
-            autoResetAccountIDs
+            autoResetAccountIDs, serveLocalUserEnabled, serveLocalUserPath, serveCodexEnabled, serveCodexPath
     }
 }
 
