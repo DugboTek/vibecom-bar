@@ -103,6 +103,35 @@ struct TokenLedgerTests {
         }
     }
 
+    @Test("reports reconcile across periods, tool metadata, repeated records and cache filters")
+    func breakdowns() async throws {
+        let (root, claude, codex) = try sandbox()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let time = "2026-09-19T10:00:00Z"
+        let message = claudeLine(id: "a", input: 5, cacheRead: 200, at: time)
+            .replacingOccurrences(of: #""type":"assistant""#,
+                with: #""type":"assistant","cwd":"/a","effort":"low","perTurnEffort":"xhigh""#)
+        try write([message, message, claudeLine(id: "b", output: 7, at: "2026-09-18T10:00:00Z")],
+                  to: claude.appendingPathComponent("a.jsonl"))
+        let request = codexTokenLine(input: 100, cached: 70, output: 10, totalInput: 100, at: time)
+        try write([#"{"type":"turn_context","payload":{"model":"gpt","cwd":"/b","effort":"medium"}}"#,
+                   request, request], to: codex.appendingPathComponent("b.jsonl"))
+        let store = ledger(root)
+        let summary = await store.update(now: Self.now)
+        let day = await store.insights(today: true, now: Self.now)
+        let week = await store.insights(today: false, now: Self.now)
+        #expect(day.volume.total == summary.today.tokens)
+        #expect(week.volume.total == summary.week.tokens)
+        #expect(day.volume.fresh == 45)
+        #expect(day.rows(.folder).first?.id == "/a")
+        #expect(day.rows(.folder, excludeCache: true).first?.id == "/b")
+        #expect(day.rows(.effort).map(\.id) == ["xhigh", "medium"])
+        #expect(week.rows(.effort).last?.id == "Unknown")
+        for dimension in UsageReport.Dimension.allCases {
+            #expect(week.rows(dimension).reduce(0) { $0 + $1.volume.total } == 322)
+        }
+    }
+
     @Test("adds up today's tokens and cost across both CLIs")
     func totalsToday() async throws {
         let (root, claude, codex) = try sandbox()

@@ -39,6 +39,16 @@
           }
         ]
       }
+    ],
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/../../MacOS/VibecomRelay\" boundary claude modelChanged"
+          }
+        ]
+      }
     ]
   }
 }

@@ -8,10 +8,25 @@ struct AccountsView: View {
         VStack(alignment: .leading, spacing: 10) {
             TokensCard(
                 summary: model.tokens, ticker: model.ticker, isCounting: model.isCountingTokens,
-                standing: model.vibecomStanding)
+                standing: model.vibecomStanding) { model.page = .insights }
+
+            GeminiUsageCard(summary: model.tokens)
 
             if let failure = model.switchFailure {
                 SwitchFailureBanner(message: failure) { model.dismissSwitchFailure() }
+            }
+
+            if let warning = model.creditBurnWarning {
+                SwitchFailureBanner(message: warning) { model.dismissCreditBurnWarning() }
+            }
+            if let notice = model.creditBlockNotice {
+                SwitchFailureBanner(message: notice) {}
+            }
+
+            if let result = model.limitResetResult {
+                SwitchFailureBanner(message: result.message, isWarning: result.failed) {
+                    model.dismissLimitResetResult()
+                }
             }
 
             if model.hasAccounts {
@@ -55,6 +70,11 @@ private struct AccountRow: View {
     @State private var isHovering = false
     @State private var isRenaming = false
     @State private var draftName = ""
+    @State private var pendingReset: LimitReset?
+    @State private var isEditingServeToken = false
+    @State private var draftServeToken = ""
+    @State private var serveTokenError: String?
+    @State private var isSavingServeToken = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -66,6 +86,9 @@ private struct AccountRow: View {
                 subtitle
                 if let error = status.error, error == .needsLogin || error == .cannotReadUsage {
                     signInPrompt(error)
+                }
+                if isEditingServeToken {
+                    serveTokenEditor
                 }
                 VStack(spacing: 2) {
                     ForEach(status.snapshot?.windows ?? []) { window in
@@ -86,6 +109,81 @@ private struct AccountRow: View {
             }
         }
         .contextMenu { menu }
+        .alert(
+            pendingReset.map { "Use a \($0.shortName) on \(status.account.label)?" } ?? "",
+            isPresented: Binding(
+                get: { pendingReset != nil }, set: { if !$0 { pendingReset = nil } })
+        ) {
+            Button("Cancel", role: .cancel) { pendingReset = nil }
+            Button("Use Reset") {
+                if let reset = pendingReset {
+                    Task { await model.useLimitReset(reset, on: status) }
+                }
+                pendingReset = nil
+            }
+        } message: {
+            if let reset = pendingReset {
+                Text(Self.confirmation(reset, status: status))
+            }
+        }
+    }
+
+    /// One button per account: how many resets it holds, and a menu to use one.
+    private func resetMenu(_ resets: [LimitReset]) -> some View {
+        let total = resets.reduce(0) { $0 + $1.remaining }
+        return Menu {
+            ForEach(resets) { reset in
+                Button(Self.menuTitle(reset)) { pendingReset = reset }
+            }
+            if resets.contains(where: { $0.kind == .full }) {
+                Divider()
+                Toggle(
+                    "Use a full reset automatically when every \(status.account.provider.displayName) account is spent",
+                    isOn: Binding(
+                        get: { model.isAutoResetOn(for: status) },
+                        set: { model.setAutoReset($0, for: status) }))
+            }
+        } label: {
+            if model.resettingAccountID == status.id {
+                ProgressView().controlSize(.mini)
+            } else {
+                Pill(
+                    text: total == 1 ? "1 reset" : "\(total) resets",
+                    systemImage: "arrow.counterclockwise", tint: Color(brand.accent))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(model.resettingAccountID != nil)
+        .help("Use a one-time reset to refill this account's limits now")
+        .accessibilityLabel("\(total) limit reset\(total == 1 ? "" : "s") for \(status.account.label)")
+    }
+
+    static func menuTitle(_ reset: LimitReset) -> String {
+        var parts = [reset.title]
+        if reset.remaining > 1 { parts.append("\(reset.remaining) left") }
+        if let expires = reset.expiresAt {
+            parts.append("use by \(expires.formatted(.dateTime.month(.abbreviated).day()))")
+        }
+        if !reset.usableNow { parts.append("not yet usable") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func confirmation(_ reset: LimitReset, status: AccountStatus) -> String {
+        var lines = [reset.effect(for: status.account.provider)]
+        if let weekly = status.snapshot?.windows.first(where: { $0.kind == .weekly }) {
+            var line = "Weekly is at \(UsageFormatter.percent(weekly.usedFraction))"
+            if let resetsAt = weekly.resetsAt {
+                line += " and resets on its own in \(UsageFormatter.countdown(to: resetsAt, from: Date()))"
+            }
+            lines.append(line + ".")
+        }
+        if !reset.usableNow {
+            lines.append("The provider says it can't be used yet; if so, it is kept.")
+        }
+        lines.append("This uses the reset and can't be undone.")
+        return lines.joined(separator: " ")
     }
 
     private var titleRow: some View {
@@ -108,12 +206,19 @@ private struct AccountRow: View {
 
             Spacer(minLength: 4)
 
-            if let resets = status.snapshot?.resetCredits, resets.available > 0 {
-                Pill(text: resets.summary, systemImage: "arrow.counterclockwise", tint: Color(brand.accent))
-                    .help(
-                        resets.usableNow > 0
-                            ? "\(resets.summary) available — you can reset a spent limit now."
-                            : "\(resets.summary) available — usable once this account hits a limit.")
+            if model.hasServeToken(status) {
+                Pill(
+                    text: "Compass", systemImage: isServed ? "person.2.fill" : "person.2",
+                    tint: isServed ? Color(brand.accent) : .secondary
+                )
+                .help(
+                    isServed
+                        ? "Another user on this Mac is signed in with this account's Compass token."
+                        : "Has a Compass token. Another user on this Mac gets it while this account is active and Serve Another User is on.")
+            }
+
+            if let resets = status.snapshot?.limitResets, !resets.isEmpty {
+                resetMenu(resets)
             }
 
             if status.isActive {
@@ -150,6 +255,66 @@ private struct AccountRow: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var isServed: Bool {
+        if case .serving = model.serveStatus { return status.isActive }
+        return false
+    }
+
+    /// Pasting a `claude setup-token` token, inline like renaming. A secure
+    /// field, so the token is never shown on screen.
+    private var serveTokenEditor: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Compass token")
+                .font(.system(size: 11, weight: .medium))
+            Text("Run `claude setup-token` signed in as this account and paste the token it prints. Only this token is ever given to the other user.")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                SecureField("sk-ant-oat…", text: $draftServeToken)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .onSubmit(saveServeToken)
+                    .onExitCommand(perform: closeServeTokenEditor)
+                Button("Save", action: saveServeToken)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(draftServeToken.isEmpty || isSavingServeToken)
+                Button("Cancel", action: closeServeTokenEditor)
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            }
+            if let serveTokenError {
+                Label(serveTokenError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 3)
+    }
+
+    private func saveServeToken() {
+        guard !isSavingServeToken else { return }
+        isSavingServeToken = true
+        let pasted = draftServeToken
+        Task {
+            let problem = await model.setServeToken(pasted, for: status)
+            isSavingServeToken = false
+            if let problem {
+                serveTokenError = problem
+            } else {
+                closeServeTokenEditor()
+            }
+        }
+    }
+
+    private func closeServeTokenEditor() {
+        isEditingServeToken = false
+        draftServeToken = ""
+        serveTokenError = nil
     }
 
     private var isSpent: Bool { status.snapshot?.windows.contains(where: \.isExhausted) ?? false }
@@ -198,6 +363,17 @@ private struct AccountRow: View {
             draftName = status.account.label
             isRenaming = true
         }
+        if status.account.provider == .claude {
+            Divider()
+            Button(model.hasServeToken(status) ? "Replace Compass Token…" : "Set Compass Token…") {
+                draftServeToken = ""
+                serveTokenError = nil
+                isEditingServeToken = true
+            }
+            if model.hasServeToken(status) {
+                Button("Remove Compass Token") { Task { await model.removeServeToken(for: status) } }
+            }
+        }
         Divider()
         Button("Remove", role: .destructive) { Task { await model.remove(status) } }
     }
@@ -206,14 +382,15 @@ private struct AccountRow: View {
 /// Why the last switch did not happen, kept on screen until dismissed.
 private struct SwitchFailureBanner: View {
     let message: String
+    var isWarning = true
     let dismiss: () -> Void
 
     var body: some View {
         Card {
             HStack(alignment: .top, spacing: 7) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(isWarning ? .orange : .green)
                     .padding(.top, 1)
                 Text(message)
                     .font(.system(size: 11))
@@ -295,7 +472,7 @@ private struct EmptyState: View {
                 Text("Add your accounts")
                     .font(.system(size: 13, weight: .semibold))
                 Text(
-                    "Add each Claude and Codex account once. vibecom keeps their logins in your keychain and shows every limit here."
+                    "Add each Claude and Codex account once. Vibecom keeps their logins in Keychain and reads Gemini in Pi from your existing Pi login."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)

@@ -10,6 +10,7 @@ final class AppModel {
     enum Page: Equatable {
         case accounts
         case addAccount
+        case insights
         case settings
     }
 
@@ -36,12 +37,17 @@ final class AppModel {
     /// Why auto swap is or is not switching each provider right now.
     private(set) var autoSwapExplanations: [String] = []
     /// Everything auto swap saw and did, for explaining a switch that did not happen.
-    let activityLog = ActivityLog()
+    let activityLog: ActivityLog
     /// Why the last switch, manual or automatic, did not happen. Shown on the
     /// accounts page, where the Use button lives.
     private(set) var switchFailure: String?
     /// The account a Use click is currently switching to.
     private(set) var switchingAccountID: UUID?
+    /// The account whose limit reset is being used right now.
+    private(set) var resettingAccountID: UUID?
+    private var autoResetAttempts: [UUID: Date] = [:]
+    /// What the last limit reset did, shown until dismissed.
+    private(set) var limitResetResult: (message: String, failed: Bool)?
     /// Whether the popover is on screen. Token counting slows down and the
     /// ticker stops animating while it is not.
     private(set) var isPopoverShown = false
@@ -50,13 +56,46 @@ final class AppModel {
     /// Where CLAUDE_CODE_OAUTH_TOKEN is set; Claude sessions started with it
     /// ignore every switch.
     private(set) var claudeTokenOverrideSources: [String] = ClaudeTokenOverride.sources()
+    /// Running Claude sessions on CLAUDE_CODE_OAUTH_TOKEN that only a restart
+    /// can move: their relay predates dropping the token.
+    private(set) var strandedTokenSessions = 0
+    /// Where Codex pacing stands: the projection behind the Fast mode choice.
+    private(set) var pacingExplanation: String?
+    /// Whether Vibecom has Fast mode on for new Codex sessions right now.
+    private(set) var codexFastModeOn = false
+    /// Codex sessions spending purchased credits on a used-up account.
+    private(set) var creditBurnWarning: String?
+    private(set) var creditBlockNotice: String?
+    /// What the token file for another local user holds right now.
+    private(set) var serveStatus: ServeStatus = .off
+    /// What the Codex login file for another local user holds right now.
+    private(set) var codexServeStatus: ServeStatus = .off
+    /// Accounts with a saved Compass token (a `claude setup-token` token).
+    private(set) var serveTokenAccountIDs: Set<UUID> = []
     var page: Page = .accounts
 
     var preferences: Preferences {
         didSet {
             guard preferences != oldValue else { return }
+            // Sample data must never change the real settings or token file.
+            guard !isPreview else { return }
             try? preferencesStore.save(preferences)
+            if ServeSettings(preferences: preferences) != ServeSettings(preferences: oldValue) {
+                Task { await syncServedLogin() }
+            }
+            if ServeSettings(codexPreferences: preferences) != ServeSettings(codexPreferences: oldValue) {
+                Task { await syncServedCodexLogin() }
+            }
             updateAppNapExemption()
+            if oldValue.codexPacingEnabled && !preferences.codexPacingEnabled {
+                applyCodexSpeed(fast: false)
+                pacingExplanation = nil
+            }
+            if !oldValue.codexPacingEnabled && preferences.codexPacingEnabled {
+                // Turning pacing on again hands the setting back to it.
+                pacingState.speed.pausedForUser = false
+                try? pacingStore.save(pacingState)
+            }
             if !preferences.autoSwapEnabled {
                 autoSwapAttempts.removeAll()
                 autoSwapActivity = nil
@@ -77,10 +116,13 @@ final class AppModel {
     private let vibecomStandingService: VibecomStandingService
     private let relayController = RelayController()
     private let relayInstaller: RelayInstaller
+    private let serveTokens: ServeTokenStore
+    private let localUserServer: LocalUserServer
+    private let codexUserServer: LocalUserServer
 
     private var timerTask: Task<Void, Never>?
     private var tokenTask: Task<Void, Never>?
-    private let ledger = TokenLedger()
+    let ledger = TokenLedger()
     /// Transcripts are re-checked this often while the count is on screen.
     static let tokenInterval: TimeInterval = 5
     /// And this often while nothing shows it, which is most of the time.
@@ -92,12 +134,23 @@ final class AppModel {
     /// Keeps App Nap from stretching the refresh timer while auto swap is on;
     /// a napping menu bar app can otherwise go many minutes between checks.
     private var autoSwapActivityToken: NSObjectProtocol?
+    private let pacingStore: CodexPacingStore
+    private var pacingState: CodexPacingState
+    private let speedController: CodexSpeedController
+    private let creditBurnDetector = CreditBurnDetector()
+    /// Moves to a sooner-resetting account are retried on a cooldown too.
+    private var rebalanceAttempts = AutoSwapAttempts()
+    /// When each account's credit burn was last announced.
+    private var creditBurnAnnounced: [String: Date] = [:]
+    private var terminationObserver: NSObjectProtocol?
 
     init() {
         let support = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VibecomBar", isDirectory: true)
         self.support = support
+        let activityLog = ActivityLog()
+        self.activityLog = activityLog
 
         let files = DiskFileStore()
         let environment = CLIEnvironment.live(files: files)
@@ -114,12 +167,27 @@ final class AppModel {
         vibecomProfile = vibecomData.flatMap(VibecomProfile.parse)
         vibecomStandingService = VibecomStandingService()
         vault = AccountVault(secrets: KeychainSecretStore(), files: files, directory: support)
+        serveTokens = ServeTokenStore(secrets: KeychainSecretStore())
+        localUserServer = LocalUserServer(
+            ownership: FileServeOwnershipStore(
+                files: files, url: support.appendingPathComponent("served-file.json")),
+            log: { activityLog.record($0) })
+        // Its own record file: each server only ever touches the file it wrote.
+        codexUserServer = LocalUserServer(
+            ownership: FileServeOwnershipStore(
+                files: files, url: support.appendingPathComponent("served-codex-file.json")),
+            log: { activityLog.record("Codex: " + $0) })
         activator = AccountActivator(vault: vault, environment: environment)
         monitor = AccountMonitor(vault: vault, activator: activator, environment: environment)
         importer = AccountImporter(environment: environment)
         preferencesStore = PreferencesStore(
             files: files, url: support.appendingPathComponent("preferences.json"))
         preferences = preferencesStore.load()
+        pacingStore = CodexPacingStore(
+            files: files, url: support.appendingPathComponent("codex-pacing.json"))
+        pacingState = pacingStore.load()
+        speedController = CodexSpeedController(
+            files: files, configURL: CodexSpeedController.defaultConfigURL)
         let executableDirectory = Bundle.main.executableURL?.deletingLastPathComponent()
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         let resources = Bundle.main.resourceURL ?? executableDirectory
@@ -128,6 +196,14 @@ final class AppModel {
             claudePlugin: resources.appendingPathComponent(
                 "VibecomRelayClaudePlugin", isDirectory: true))
         relayIsInstalled = Provider.allCases.contains(where: relayInstaller.isInstalled)
+        codexFastModeOn = pacingState.speed.managing
+        // Fast mode is only on while Vibecom is watching the pace. Put the
+        // Codex config back when the app quits.
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyCodexSpeed(fast: false) }
+        }
         if preferences.liveRelayEnabled {
             repairRelayIfNeeded()
         }
@@ -159,13 +235,16 @@ final class AppModel {
         relayIsInstalled = Provider.allCases.contains(where: relayInstaller.isInstalled)
     }
 
-    private func queueRelayHandoff(from source: StoredAccount?, to target: StoredAccount) -> Int {
+    private func queueRelayHandoff(
+        from source: StoredAccount?, to target: StoredAccount,
+        matching: (RelaySession) -> Bool = { _ in true }
+    ) -> Int {
         guard preferences.liveRelayEnabled, relayInstaller.isInstalled(target.provider) else {
             activityLog.record(
                 "Live Handoff is off for \(target.provider.displayName); running sessions keep their account.")
             return 0
         }
-        let count = relayController.queueHandoff(from: source, to: target)
+        let count = relayController.queueHandoff(from: source, to: target, matching: matching)
         activityLog.record(
             "Live Handoff: asked \(count) running \(target.provider.displayName) session\(count == 1 ? "" : "s") to move.")
         if target.provider == .claude, !claudeTokenOverrideSources.isEmpty {
@@ -259,7 +338,8 @@ final class AppModel {
 
     /// Sample accounts for layout snapshots, so rendering the UI never touches
     /// the keychain (and never puts a password prompt on screen).
-    func loadPreviewAccounts() {
+    func loadPreviewAccounts(serving: Bool = false) {
+        isPreview = true
         let now = Date()
         func window(_ id: String, _ label: String, _ kind: UsageWindow.Kind, _ used: Double, _ hours: Double) -> UsageWindow {
             UsageWindow(id: id, label: label, kind: kind, usedFraction: used, resetsAt: now.addingTimeInterval(hours * 3600))
@@ -313,6 +393,15 @@ final class AppModel {
             allTime: VibecomStanding.Period(position: 4, tokens: 611_800_000),
             streakDays: 9)
         lastUpdated = now
+
+        if serving {
+            preferences.serveLocalUserEnabled = true
+            if let active = statuses.first(where: { $0.account.provider == .claude && $0.isActive }) {
+                serveTokenAccountIDs = [active.account.id]
+                serveStatus = .serving(
+                    account: active.account.label, path: preferences.serveLocalUserPath, group: "compassauth")
+            }
+        }
     }
 
     // MARK: - Reading usage
@@ -324,11 +413,25 @@ final class AppModel {
 
         repairRelayIfNeeded()
         claudeTokenOverrideSources = ClaudeTokenOverride.sources()
+        let tokenSessions = relayController.tokenOverrideSessions()
+        if tokenSessions.stranded != strandedTokenSessions, tokenSessions.stranded > 0 {
+            activityLog.record(
+                "\(tokenSessions.stranded) running Claude session\(tokenSessions.stranded == 1 ? " was" : "s were") started with CLAUDE_CODE_OAUTH_TOKEN by an older relay; they stay on that token's account until restarted.")
+        }
+        strandedTokenSessions = tokenSessions.stranded
         async let refreshedStanding = fetchVibecomStanding()
         let previous = statuses
         let current = await monitor.refreshAll()
-        let final = await autoSwapIfNeeded(current)
+        let afterReset = await autoResetIfNeeded(current)
+        let swapped = await autoSwapIfNeeded(afterReset)
+        let final = await paceCodex(swapped)
         statuses = final
+        handOffSessionsOnSpentAccounts(final)
+        blockCodexCreditsIfNeeded(final)
+        await checkCreditBurn(final)
+        hasReadAccounts = true
+        await syncServedLogin()
+        await syncServedCodexLogin()
         if let refreshedStanding = await refreshedStanding {
             vibecomStanding = refreshedStanding
         }
@@ -340,13 +443,16 @@ final class AppModel {
     }
 
     private func autoSwapIfNeeded(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let activeClaude = current.first { $0.account.provider == .claude && $0.isActive }
+        let claudeModel = activeClaude.flatMap { relayController.latestClaudeModel(for: $0.account) }
+            ?? configuredClaudeModel()
         let owners = await monitor.lastLiveOwners
         for status in current { activityLog.record(AutoSwapPlanner.logLine(for: status)) }
         for (provider, owner) in owners.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             activityLog.record("\(provider.displayName) live login: \(describe(owner, in: current))")
         }
         autoSwapExplanations = Provider.allCases.compactMap {
-            AutoSwapPlanner.explanation(for: $0, in: current)
+            AutoSwapPlanner.explanation(for: $0, in: current, claudeModel: claudeModel)
         }
         guard preferences.autoSwapEnabled else {
             activityLog.record("Auto swap is off.")
@@ -354,10 +460,10 @@ final class AppModel {
         }
         for explanation in autoSwapExplanations { activityLog.record(explanation) }
 
-        autoSwapAttempts.reconcile(with: current)
+        autoSwapAttempts.reconcile(with: current, claudeModel: claudeModel)
 
         var switched = false
-        for decision in AutoSwapPlanner.decisions(in: current) {
+        for decision in AutoSwapPlanner.decisions(in: current, claudeModel: claudeModel) {
             guard autoSwapAttempts.shouldAttempt(decision, now: Date()) else {
                 activityLog.record(
                     "\(decision.provider.displayName): waiting to retry the failed switch to \(decision.to.label).")
@@ -368,11 +474,25 @@ final class AppModel {
                 "Auto swap: \(decision.provider.displayName) \(decision.from.label) → \(decision.to.label)")
             do {
                 try await monitor.activate(decision.to)
+                if decision.provider == .claude {
+                    await syncServedLogin(active: decision.to)
+                } else {
+                    await syncServedCodexLogin(active: decision.to)
+                }
                 switched = true
                 switchFailure = nil
                 autoSwapActivityIsFailure = false
                 activityLog.record("Auto swap succeeded.")
-                let relays = queueRelayHandoff(from: decision.from, to: decision.to)
+                let relays = queueRelayHandoff(from: decision.from, to: decision.to) { session in
+                    guard decision.provider == .claude,
+                        let source = activeClaude,
+                        let target = current.first(where: { $0.account.id == decision.to.id })
+                    else { return true }
+                    let model = session.model ?? claudeModel
+                    return AutoSwapPlanner.isNearLimit(source, claudeModel: model)
+                        && !AutoSwapPlanner.relevantWindows(target, claudeModel: model).isEmpty
+                        && !AutoSwapPlanner.isNearLimit(target, claudeModel: model)
+                }
                 if relays > 0 {
                     autoSwapActivity = "Moving \(relays) live \(decision.provider.displayName) session\(relays == 1 ? "" : "s") after the current turn."
                 } else {
@@ -401,6 +521,179 @@ final class AppModel {
         // Re-read once so the Active badge and menu-bar title immediately
         // reflect successful switches without recursively applying the policy.
         return switched ? await monitor.refreshAll() : current
+    }
+
+    // MARK: - Codex pacing
+
+    /// Records the reading, moves new sessions to the running window that
+    /// resets soonest, and turns Fast mode on or off from the projected pace.
+    private func paceCodex(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let now = Date()
+        pacingState.history.record(current, fast: pacingState.speed.managing, at: now)
+        defer { try? pacingStore.save(pacingState) }
+        guard preferences.codexPacingEnabled else {
+            if pacingState.speed.managing { applyCodexSpeed(fast: false) }
+            pacingExplanation = nil
+            return current
+        }
+
+        var result = current
+        if let decision = CodexRebalancer.decision(in: current, now: now),
+            rebalanceAttempts.shouldAttempt(decision, now: now)
+        {
+            rebalanceAttempts.record(decision, at: now)
+            activityLog.record(
+                "Pacing: Codex \(decision.from.label) → \(decision.to.label), whose week resets sooner.")
+            do {
+                try await monitor.activate(decision.to)
+                autoSwapActivity = "New Codex sessions use \(decision.to.label), whose week resets sooner."
+                autoSwapActivityIsFailure = false
+                result = await monitor.refreshAll()
+            } catch {
+                activityLog.record("Pacing switch failed: \(Self.describeSwitchFailure(error)) [\(error)]")
+            }
+        }
+
+        guard !pacingState.speed.pausedForUser else {
+            pacingExplanation =
+                "You changed Codex's service_tier yourself, so pacing leaves it alone. Turn pacing off and on to hand it back."
+            return result
+        }
+        let plan = CodexPacer.plan(
+            statuses: result, rate: pacingState.history.standardRate(now: now),
+            currentlyFast: pacingState.speed.managing, now: now)
+        pacingExplanation = plan.explanation
+        activityLog.record(plan.explanation)
+        applyCodexSpeed(fast: plan.fast)
+        return result
+    }
+
+    private func applyCodexSpeed(fast: Bool) {
+        do {
+            switch try speedController.apply(fast: fast, state: &pacingState.speed) {
+            case .unchanged:
+                break
+            case .enabledFast:
+                activityLog.record("Pacing: Fast mode on for new Codex sessions (service_tier = \"fast\").")
+            case .restored:
+                activityLog.record("Pacing: Fast mode off; Codex config restored.")
+            case .userTookOver(let value):
+                activityLog.record(
+                    "Pacing: service_tier was changed outside vibecom bar (now \(value ?? "unset")); leaving it alone.")
+                pacingExplanation =
+                    "You changed Codex's service_tier yourself, so pacing leaves it alone. Turn pacing off and on to hand it back."
+            }
+        } catch {
+            activityLog.record("Pacing: couldn't update the Codex config: \(error)")
+        }
+        codexFastModeOn = pacingState.speed.managing
+        try? pacingStore.save(pacingState)
+    }
+
+    // MARK: - Credit guard
+
+    private func blockCodexCreditsIfNeeded(_ current: [AccountStatus]) {
+        guard preferences.blockCodexCredits, relayInstaller.isInstalled(.codex) else {
+            creditBlockNotice = nil
+            return
+        }
+        var blocked = 0
+        for status in current where status.account.provider == .codex {
+            guard status.snapshot?.windows.contains(where: \.isExhausted) == true else { continue }
+            blocked += relayController.queueCreditBlock(for: status.account)
+        }
+        if blocked > 0 {
+            creditBlockNotice =
+                "Credit protection queued a stop for \(blocked) Codex session\(blocked == 1 ? "" : "s"). Each finishes its current turn before closing."
+            activityLog.record(creditBlockNotice!)
+        }
+    }
+
+    /// A used-up account that is no longer the active one never triggers an
+    /// auto swap, so sessions still running on it were never asked to move
+    /// and went on spending credits. Ask them to move to the active account.
+    private func handOffSessionsOnSpentAccounts(_ current: [AccountStatus]) {
+        guard preferences.autoSwapEnabled, preferences.liveRelayEnabled else { return }
+        for provider in Provider.allCases where relayInstaller.isInstalled(provider) {
+            let accounts = current.filter { $0.account.provider == provider }
+            guard let active = accounts.first(where: \.isActive), !AutoSwapPlanner.isNearLimit(active)
+            else { continue }
+            if provider == .claude {
+                // Their account is unknown, so no switch ever reaches them;
+                // auto swap means the active account is the one to use.
+                let fallback = configuredClaudeModel()
+                let count = relayController.queueTokenHandoff(to: active.account) {
+                    !AutoSwapPlanner.isNearLimit(active, claudeModel: $0.model ?? fallback)
+                }
+                if count > 0 {
+                    activityLog.record(
+                        "Live Handoff: \(count) Claude session\(count == 1 ? " runs" : "s run") on CLAUDE_CODE_OAUTH_TOKEN; moving to \(active.account.label) after the current turn.")
+                    autoSwapActivity = "Moving \(count) Claude session\(count == 1 ? "" : "s") off CLAUDE_CODE_OAUTH_TOKEN to \(active.account.label)."
+                    autoSwapActivityIsFailure = false
+                }
+            }
+            for spent in accounts where !spent.isActive && AutoSwapPlanner.isNearLimit(spent) {
+                let fallback = provider == .claude ? configuredClaudeModel() : nil
+                let count = relayController.queueHandoff(from: spent.account, to: active.account) {
+                    !AutoSwapPlanner.isNearLimit(active, claudeModel: $0.model ?? fallback)
+                }
+                guard count > 0 else { continue }
+                activityLog.record(
+                    "Live Handoff: \(count) \(provider.displayName) session\(count == 1 ? " is" : "s are") still on spent \(spent.account.label); moving to \(active.account.label) after the current turn.")
+                autoSwapActivity = "Moving \(count) \(provider.displayName) session\(count == 1 ? "" : "s") off \(spent.account.label), which is used up."
+                autoSwapActivityIsFailure = false
+            }
+        }
+    }
+
+    private func checkCreditBurn(_ current: [AccountStatus]) async {
+        // Reads the end of every active transcript; keep it off the main thread.
+        let detector = creditBurnDetector
+        let burns = await Task.detached(priority: .utility) {
+            detector.burns(statuses: current)
+        }.value
+        guard !burns.isEmpty else {
+            creditBurnWarning = nil
+            return
+        }
+        let roomy = current
+            .filter { $0.account.provider == .codex && !AutoSwapPlanner.isNearLimit($0) && $0.error == nil }
+            .min { ($0.headline?.usedFraction ?? 1) < ($1.headline?.usedFraction ?? 1) }
+        let destination = roomy.map { " \($0.account.label) still has room." } ?? ""
+        let lines = burns.map { burn -> String in
+            let who = burn.accountLabel ?? "a used-up account"
+            let sessions = "\(burn.sessions) Codex session\(burn.sessions == 1 ? "" : "s")"
+            return "\(sessions) on \(who) spent \(Self.creditsText(burn.creditsSpent)) credits in the last hour"
+        }
+        creditBurnWarning =
+            "Codex is paying with credits: \(lines.joined(separator: "; ")). That account's weekly allowance is used up.\(destination) Interactive sessions move after their current turn; quit scripted runs (codex exec) or let them finish."
+        let now = Date()
+        for burn in burns {
+            let key = burn.accountID?.uuidString ?? "unknown"
+            activityLog.record(
+                "Credit guard: \(burn.sessions) session(s) on \(burn.accountLabel ?? "an unknown account") spent \(Self.creditsText(burn.creditsSpent)) credits: \(burn.sessionFiles.map(\.lastPathComponent).joined(separator: ", "))")
+            if let last = creditBurnAnnounced[key], now.timeIntervalSince(last) < 3600 { continue }
+            creditBurnAnnounced[key] = now
+            post(
+                id: "credit-burn-\(key)-\(Int(now.timeIntervalSince1970))",
+                title: "Codex is spending credits",
+                body: "\(burn.sessions) session\(burn.sessions == 1 ? "" : "s") on \(burn.accountLabel ?? "a used-up account") spent \(Self.creditsText(burn.creditsSpent)) credits.\(destination)")
+        }
+    }
+
+    private static func creditsText(_ credits: Double) -> String {
+        credits.formatted(.number.precision(.fractionLength(0)))
+    }
+
+    private func configuredClaudeModel() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let model = env["ANTHROPIC_MODEL"], !model.isEmpty { return model }
+        let home = env["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        guard let data = try? Data(contentsOf: home.appendingPathComponent("settings.json")),
+            let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return settings["model"] as? String
     }
 
     private func fetchVibecomStanding() async -> VibecomStanding? {
@@ -437,6 +730,12 @@ final class AppModel {
             activityLog.record(
                 "Use: \(status.account.provider.displayName) → \(status.account.label)")
             try await monitor.activate(status.account)
+            if status.account.provider == .claude {
+                // Follow the switch at once rather than after the next read.
+                await syncServedLogin(active: status.account)
+            } else {
+                await syncServedCodexLogin(active: status.account)
+            }
             let relays = queueRelayHandoff(from: source, to: status.account)
             if relays > 0 {
                 autoSwapActivity = "Moving \(relays) live \(status.account.provider.displayName) session\(relays == 1 ? "" : "s") after the current turn."
@@ -457,6 +756,100 @@ final class AppModel {
     }
 
     func dismissSwitchFailure() { switchFailure = nil }
+
+    // MARK: - Limit resets
+
+    /// Spends one of the account's one-time limit resets, then reads usage
+    /// again so the refilled limit shows straight away.
+    func useLimitReset(_ reset: LimitReset, on status: AccountStatus) async {
+        guard resettingAccountID == nil else { return }
+        resettingAccountID = status.id
+        limitResetResult = nil
+        defer { resettingAccountID = nil }
+        let name = "\(status.account.provider.displayName) \(status.account.label)"
+        activityLog.record("Limit reset: using \(reset.title) on \(name).")
+        do {
+            let outcome = try await monitor.useLimitReset(reset, on: status.account)
+            let message = outcome.message(for: status.account.label)
+            activityLog.record("Limit reset: \(message)")
+            limitResetResult = (message, !outcome.succeeded)
+            if outcome.succeeded {
+                post(
+                    id: "limit-reset-\(status.id.uuidString)-\(Date().timeIntervalSince1970)",
+                    title: "\(status.account.provider.displayName) limits reset",
+                    body: message)
+            }
+        } catch {
+            activityLog.record("Limit reset failed on \(name): \(error)")
+            limitResetResult = (
+                "Couldn't use the reset on \(status.account.label): \(Self.describeSwitchFailure(error)). Nothing was spent unless the provider says otherwise.",
+                true)
+        }
+        await refresh()
+    }
+
+    func dismissLimitResetResult() { limitResetResult = nil }
+
+    func isAutoResetOn(for status: AccountStatus) -> Bool {
+        preferences.autoResetAccountIDs.contains(status.id)
+    }
+
+    func setAutoReset(_ on: Bool, for status: AccountStatus) {
+        var ids = preferences.autoResetAccountIDs.filter { $0 != status.id }
+        if on { ids.append(status.id) }
+        preferences.autoResetAccountIDs = ids
+        activityLog.record(
+            "Auto reset \(on ? "on" : "off") for \(status.account.provider.displayName) \(status.account.label).")
+    }
+
+    /// When every account of a provider is spent, uses a full limit reset on
+    /// the opted-in account whose weekly reset is furthest away, then reads
+    /// usage again so auto swap can move to it in the same refresh.
+    private func autoResetIfNeeded(_ current: [AccountStatus]) async -> [AccountStatus] {
+        let enabled = Set(preferences.autoResetAccountIDs)
+        guard !enabled.isEmpty else { return current }
+        for line in AutoResetPlanner.explanation(in: current, enabled: enabled) {
+            activityLog.record(line)
+        }
+        var used = false
+        let active = current.first { $0.isActive && $0.account.provider == .claude }
+        let model = active.flatMap { relayController.latestClaudeModel(for: $0.account) } ?? configuredClaudeModel()
+        for decision in AutoResetPlanner.decisions(in: current, enabled: enabled, claudeModel: model) {
+            let account = decision.account
+            // One try per account per half hour: a refused reset is kept, and
+            // asking every minute would only repeat the refusal.
+            if let last = autoResetAttempts[account.id], Date().timeIntervalSince(last) < 30 * 60 {
+                continue
+            }
+            autoResetAttempts[account.id] = Date()
+            let name = "\(account.provider.displayName) \(account.label)"
+            let week = decision.weeklyResetsAt.map {
+                " (its week resets in \(UsageFormatter.countdown(to: $0, from: Date())))"
+            } ?? ""
+            activityLog.record(
+                "Auto reset: every \(account.provider.displayName) account is spent; using a \(decision.reset.shortName) on \(account.label)\(week).")
+            do {
+                let outcome = try await monitor.useLimitReset(decision.reset, on: account)
+                let message = outcome.message(for: account.label)
+                activityLog.record("Auto reset: \(message)")
+                limitResetResult = (message, !outcome.succeeded)
+                post(
+                    id: "auto-reset-\(account.id.uuidString)-\(Date().timeIntervalSince1970)",
+                    title: outcome.succeeded ? "\(account.provider.displayName) limits reset" : "Auto reset didn't run",
+                    body: message)
+                used = used || outcome.succeeded
+            } catch {
+                activityLog.record("Auto reset failed on \(name): \(error)")
+                limitResetResult = (
+                    "Auto reset couldn't use the reset on \(account.label): \(Self.describeSwitchFailure(error)).",
+                    true)
+            }
+        }
+        return used ? await monitor.refreshAll() : current
+    }
+
+    /// Hidden until the next reading still finds credits being spent.
+    func dismissCreditBurnWarning() { creditBurnWarning = nil }
 
     func revealActivityLog() {
         NSWorkspace.shared.activateFileViewerSelecting([activityLog.url])
@@ -531,7 +924,121 @@ final class AppModel {
 
     func remove(_ status: AccountStatus) async {
         try? await vault.remove(status.account.id)
+        try? await serveTokens.remove(for: status.account.id)
+        serveTokenAccountIDs.remove(status.account.id)
         await refresh()
+    }
+
+    // MARK: - Serving another local user
+
+    /// The active saved Claude account as of the last read, or nil before the
+    /// first read finishes.
+    private var activeClaudeAccount: StoredAccount? {
+        statuses.first { $0.account.provider == .claude && $0.isActive }?.account
+    }
+
+    private var hasReadAccounts = false
+    private var hasListedServeTokens = false
+    /// Set for snapshot sample data, which never touches disk or the keychain.
+    private var isPreview = false
+
+    /// Writes the active account's Compass token to the shared file, or
+    /// removes it. Before the first read the active account is unknown, so
+    /// nothing is touched yet; launch syncs once that read completes.
+    private func syncServedLogin(active: StoredAccount? = nil) async {
+        guard !isPreview, hasReadAccounts || active != nil else { return }
+        // Listed once; setting and removing a token keep the set current after that.
+        if !hasListedServeTokens, let ids = try? await serveTokens.accountIDs() {
+            serveTokenAccountIDs = ids
+            hasListedServeTokens = true
+        }
+        serveStatus = await localUserServer.sync(
+            settings: ServeSettings(preferences: preferences),
+            active: active ?? activeClaudeAccount,
+            tokens: serveTokens)
+    }
+
+    /// When an early Codex renewal for the served copy was last tried, so a
+    /// failing one is retried every half hour rather than on every refresh.
+    private var codexEarlyRenewalAttempts: [UUID: Date] = [:]
+    private static let codexEarlyRenewalRetry: TimeInterval = 30 * 60
+
+    private var activeCodexAccount: StoredAccount? {
+        statuses.first { $0.account.provider == .codex && $0.isActive }?.account
+    }
+
+    /// Writes an access-only copy of the active Codex login for the other user,
+    /// or removes it. A login with under `CodexServe.renewBelow` left is renewed
+    /// here first, so the served copy keeps days of life; if that fails and less
+    /// than a day is left, the file is removed and the other user pauses.
+    private func syncServedCodexLogin(active: StoredAccount? = nil) async {
+        guard !isPreview, hasReadAccounts || active != nil else { return }
+        let settings = ServeSettings(codexPreferences: preferences)
+        let account = active ?? activeCodexAccount
+        var credentials: CodexCredentials?
+        if settings.isEnabled, let account, account.provider == .codex {
+            if case .codex(let saved) = try? await vault.secret(for: account.id) {
+                credentials = saved
+                let lastTry = codexEarlyRenewalAttempts[account.id]
+                if CodexServe.needsRenewal(saved, now: Date()),
+                    lastTry.map({ Date().timeIntervalSince($0) >= Self.codexEarlyRenewalRetry }) ?? true
+                {
+                    codexEarlyRenewalAttempts[account.id] = Date()
+                    do {
+                        try await monitor.renewCredentials(for: account)
+                        activityLog.record("Codex: renewed \(account.label) early so the served copy keeps its life.")
+                        if case .codex(let renewed) = try? await vault.secret(for: account.id) {
+                            credentials = renewed
+                        }
+                    } catch {
+                        activityLog.record("Codex: couldn't renew \(account.label) early (\(type(of: error))).")
+                    }
+                }
+            }
+        }
+        codexServeStatus = codexUserServer.sync(codex: settings, active: account, credentials: credentials)
+    }
+
+    func hasServeToken(_ status: AccountStatus) -> Bool {
+        serveTokenAccountIDs.contains(status.account.id)
+    }
+
+    /// Saves a pasted `claude setup-token` token for an account. Returns why it
+    /// was refused, or nil once saved. The token is never logged.
+    func setServeToken(_ raw: String, for status: AccountStatus) async -> String? {
+        guard status.account.provider == .claude else { return "Only Claude accounts can serve another user." }
+        var savedLogin: ClaudeCredentials?
+        if case .claude(let credentials) = try? await vault.secret(for: status.account.id) {
+            savedLogin = credentials
+        }
+        do {
+            let token = try ServeToken.validate(raw, savedLogin: savedLogin)
+            try await serveTokens.set(token, for: status.account.id)
+        } catch let error as ServeTokenError {
+            return error.message
+        } catch {
+            return "Couldn't save the token in the keychain: \(Self.describeSwitchFailure(error))"
+        }
+        serveTokenAccountIDs.insert(status.account.id)
+        activityLog.record("Compass token saved for \(status.account.label).")
+        await syncServedLogin()
+        return nil
+    }
+
+    func removeServeToken(for status: AccountStatus) async {
+        do {
+            try await serveTokens.remove(for: status.account.id)
+            serveTokenAccountIDs.remove(status.account.id)
+            activityLog.record("Compass token removed for \(status.account.label).")
+        } catch {
+            activityLog.record("Couldn't remove the Compass token for \(status.account.label): \(error)")
+        }
+        await syncServedLogin()
+    }
+
+    func revealServeFolder() {
+        let folder = URL(fileURLWithPath: preferences.serveLocalUserPath).deletingLastPathComponent()
+        NSWorkspace.shared.activateFileViewerSelecting([folder])
     }
 
     func rename(_ status: AccountStatus, to label: String) async {

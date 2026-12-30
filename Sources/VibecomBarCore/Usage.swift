@@ -74,12 +74,16 @@ public struct UsageSnapshot: Equatable, Sendable {
     public let accountID: String?
     public let fetchedAt: Date
     public let resetCredits: ResetCredits?
+    /// One-time resets this account can use now. Nil when none were reported.
+    public let limitResets: [LimitReset]?
 
     public init(
         provider: Provider, windows: [UsageWindow], plan: String?, email: String?,
-        accountID: String?, fetchedAt: Date, resetCredits: ResetCredits? = nil
+        accountID: String?, fetchedAt: Date, resetCredits: ResetCredits? = nil,
+        limitResets: [LimitReset]? = nil
     ) {
         self.resetCredits = resetCredits
+        self.limitResets = limitResets ?? CodexLimitResets.summary(resetCredits)
         self.provider = provider
         self.windows = windows
         self.plan = plan
@@ -200,7 +204,8 @@ public enum ClaudeUsageParser {
         let windows = fromList.isEmpty ? legacyWindows(root) : fromList
 
         return UsageSnapshot(
-            provider: .claude, windows: windows, plan: nil, email: nil, accountID: nil, fetchedAt: fetchedAt)
+            provider: .claude, windows: windows, plan: nil, email: nil, accountID: nil,
+            fetchedAt: fetchedAt, limitResets: ClaudeLimitResets.resets(from: root))
     }
 
     /// The `limits` list is what Claude Code's own /usage screen renders, and it

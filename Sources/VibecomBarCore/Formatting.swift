@@ -34,6 +34,12 @@ public enum UsageFormatter {
         return "<1m"
     }
 
+    /// A duration in hours, compact: "40m", "7h", "1d 18h".
+    public static func hours(_ hours: Double) -> String {
+        let now = Date(timeIntervalSinceReferenceDate: 0)
+        return countdown(to: now.addingTimeInterval(max(hours, 0) * 3600), from: now)
+    }
+
     public static func resetDescription(at date: Date, from now: Date, timeZone: TimeZone = .current)
         -> String
     {
